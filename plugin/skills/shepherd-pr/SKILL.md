@@ -31,18 +31,21 @@ its verdict via the GitHub Checks API. **No manual reviewer agent is needed.**
 
 ```
 /ai-pack:shepherd-pr [PR_NUMBER]
-/ai-pack:shepherd-pr [PR_NUMBER] iter=N wait_iter=N
+/ai-pack:shepherd-pr [PR_NUMBER] iter=N wait_iter=N run=ID
 ```
 
 If `PR_NUMBER` is omitted, auto-detect from the current branch.
-On wakeup re-entries the prompt will include `iter=N wait_iter=N` — parse them but do not show them to the user.
+On wakeup re-entries the prompt will include `iter=N wait_iter=N run=ID` — parse them
+but do not show them to the user. `run` is this shepherd's identity across wakeups; it
+is what the tree lock keys on (see §Tree Lock), so it must be threaded through every
+`ScheduleWakeup` unchanged.
 
 ---
 
 ## State Machine (per invocation)
 
 ```
-PARSE args → PR number + iter (default 0) + wait_iter (default 0)
+PARSE args → PR number + iter (default 0) + wait_iter (default 0) + run (minted if absent)
 MAX_ITER=10 (fix attempts — safety cap, convergence-gated; see A2)  MAX_WAIT_ITER=30 (polling rounds)
 
 FETCH state: unresolved threads, review body, CI terminal?, verdict
@@ -50,19 +53,23 @@ FETCH state: unresolved threads, review body, CI terminal?, verdict
   CI_FAILING excludes the review gate check (it fails BY DESIGN on changes-requested)
 
 IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_UNKNOWN == 0 AND CI all-terminal AND CI_FAILING == 0 AND verdict == APPROVED:
-  → ✅ SUCCESS REPORT — stop, no wakeup        [checked before iter guards]
+  → release tree lock → ✅ SUCCESS REPORT — stop, no wakeup   [checked before iter guards]
 
 IF iter >= MAX_ITER → ESCALATE (too many fix attempts) — stop, no wakeup
 IF wait_iter >= MAX_WAIT_ITER → ESCALATE (CI/reviewer stuck) — stop, no wakeup
-IF same bot findings re-raised 2 consecutive passes → STUCK REPORT — stop, no wakeup  [see A2 convergence rule]
+IF same bot findings re-raised 2 consecutive passes → release tree lock → STUCK REPORT — stop, no wakeup  [A2]
 
 IF ACTIONABLE == 1:
+  → TAKE TREE (Step 3a): lock free-or-ours AND tree clean?
+      NO  → ScheduleWakeup(120s, iter=$ITER, wait_iter=$((WAIT_ITER+1)))   # route H
+            → stop                                      [no fix attempted, iter unchanged]
+      YES → checkout $BRANCH
   → Fix findings (threads and/or review body), commit, push, reply, resolve
   → ScheduleWakeup(270s, iter=$((ITER+1)), wait_iter=0)
   → stop
 
 IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_FAILING > 0:
-  → ⛔ CI FAILURE REPORT — stop, no wakeup     [before Route C — fail fast]
+  → release tree lock → ⛔ CI FAILURE REPORT — stop, no wakeup   [before Route C — fail fast]
 
 IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_PENDING > 0:
   → ScheduleWakeup(120s, iter=$ITER, wait_iter=$((WAIT_ITER+1)))
@@ -77,7 +84,7 @@ IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_UNKNOWN == 0 AND CI_PENDING ==
   → stop
 
 IF ACTIONABLE == 0 AND ... AND verdict is neither APPROVED nor PENDING:
-  → 🔎 REVIEWED-NOT-APPROVED REPORT — stop, no wakeup   [terminal verdict, nothing to act on]
+  → release tree lock → 🔎 REVIEWED-NOT-APPROVED REPORT — stop, no wakeup  [terminal verdict]
                                                         [complement, not a list: catches DISMISSED too]
 ```
 
@@ -88,14 +95,86 @@ IF ACTIONABLE == 0 AND ... AND verdict is neither APPROVED nor PENDING:
 
 ---
 
+## Tree Lock
+
+One working tree, possibly several shepherds. A second shepherd that checks out its own
+branch mid-fix, or commits while another is staging, corrupts both passes. The lock
+below makes tree access exclusive.
+
+```bash
+LOCK="$(git rev-parse --absolute-git-dir)/ai-pack-shepherd.lock"
+LOCK_TTL=1800   # 30 min — far longer than the longest wakeup delay (270s)
+```
+
+**Every snippet below re-derives `$LOCK` itself, on purpose.** Each `Bash` call is a
+fresh shell: a shell function or variable defined in one step does not exist in the
+next. A `release_lock` that silently fails with "command not found" would leave the lock
+behind and block the next shepherd for the full `LOCK_TTL` — so the release is a
+self-contained block, not a function call. The only value it needs from earlier is
+`$RUN_ID`, which Step 1 prints; substitute it literally if it is not set in the shell
+you are running.
+
+Three properties it has to have, and why:
+
+- **It lives in `.git/`, not the worktree.** `--absolute-git-dir` because the path must
+  survive a `cd`, and inside `.git/` because a lock file in the tree would show up in
+  `git status`, risk being committed, and be wiped by a checkout. Per-worktree, not
+  `--git-common-dir`: the resource is one tree, and git already refuses to check out a
+  branch another worktree holds.
+- **It survives process exit.** This skill is wakeup-driven — between passes no process
+  of ours is alive, so a PID- or flock-based lock would read as abandoned on every
+  re-entry. The lock therefore records *who* rather than *what process*, and is stale
+  only by age.
+- **It is reentrant for us and only us.** It stores `RUN_ID`, not just `PR`, so our own
+  next wakeup reclaims it while a second shepherd started against the same PR backs
+  off. Keying on `PR` alone would let two shepherds on one PR interleave commits.
+- **The timestamp is parsed digits-only.** A lock file carrying `\r` (written on a
+  Windows host, or through a tool that emits CRLF) makes `$((NOW - $L_AT))` raise an
+  arithmetic syntax error, and the error makes the enclosing test read *false* — so the
+  shepherd would conclude the lock was stale and steal a tree that is genuinely held.
+  That is a fail-open failure, the worst kind here, so strip to digits before any
+  arithmetic.
+
+**Acquire** (Route B only — see Step 3a). **Release** on every terminal exit, and only
+if the lock is ours:
+
+```bash
+# RELEASE — self-contained; run as-is in any shell, with RUN_ID set or substituted.
+LOCK="$(git rev-parse --absolute-git-dir)/ai-pack-shepherd.lock"
+if [ -f "$LOCK" ]; then
+  read -r L_PR L_RUN _ < "$LOCK" 2>/dev/null || L_RUN=""
+  if [ "$L_RUN" = "$RUN_ID" ]; then
+    rm -f "$LOCK" && echo "🔓 released tree lock"
+  else
+    echo "🔒 lock belongs to run ${L_RUN:-?} (PR #${L_PR:-?}) — leaving it alone"
+  fi
+fi
+```
+
+Run the release block immediately before printing any terminal report — Route A (success),
+Route D (CI failure), Route G (reviewed-not-approved), and both A2 escalations. A pass
+that never acquired the lock still runs it safely: the ownership test makes it a no-op.
+Routes C, E, and F do **not** release — they schedule a wakeup, and the same `RUN_ID`
+will reclaim the tree next pass.
+
+A stale lock needs no reaper. If a shepherd dies mid-fix — escalation, a killed session,
+a crash — the lock simply ages out after `LOCK_TTL` and the next shepherd takes the tree.
+
+---
+
 ## Step 1 — Parse Args and Resolve PR
 
 ```bash
-# Parse PR, iter, and wait_iter from args (e.g. "88 iter=2 wait_iter=5")
+# Parse PR, iter, wait_iter, and run from args (e.g. "88 iter=2 wait_iter=5 run=1770...-91234")
 ARGS="${SKILL_ARGS:-}"
 PR=$(echo "$ARGS" | grep -oE '^[0-9]+' || true)
 ITER=$(echo " $ARGS" | grep -oE ' iter=([0-9]+)' | grep -oE '[0-9]+$' || echo "0")  # leading space prevents matching inside wait_iter=
 WAIT_ITER=$(echo "$ARGS" | grep -oE 'wait_iter=([0-9]+)' | grep -oE '[0-9]+$' || echo "0")
+# This shepherd's identity, minted on the first pass and threaded through every wakeup.
+# Keyed on by the tree lock so our own re-entry is reentrant while a SECOND shepherd on
+# the same PR is not. Never re-mint it when the args already carry one.
+RUN_ID=$(echo "$ARGS" | grep -oE 'run=[A-Za-z0-9_-]+' | cut -d= -f2 || true)
+[ -n "$RUN_ID" ] || RUN_ID="$(date +%s)-$$"
 MAX_ITER=10
 MAX_WAIT_ITER=30
 
@@ -111,10 +190,15 @@ REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner)
 BRANCH=$(gh pr view "$PR" --json headRefName -q .headRefName)
 HEAD_SHA=$(gh pr view "$PR" --json headRefOid -q .headRefOid)
 
-echo "PR #$PR  iter=$ITER  wait_iter=$WAIT_ITER  branch: $BRANCH  HEAD: ${HEAD_SHA:0:7}"
-
-git checkout "$BRANCH" || { echo "❌ git checkout $BRANCH failed — aborting"; exit 1; }
+echo "PR #$PR  iter=$ITER  wait_iter=$WAIT_ITER  run=$RUN_ID  branch: $BRANCH  HEAD: ${HEAD_SHA:0:7}"
 ```
+
+**No checkout happens here, deliberately.** Every value this pass needs — `REPO`,
+`BRANCH`, `HEAD_SHA`, and all of Step 2's state — comes from `gh`, which queries
+GitHub and never reads the working tree. Only Route B edits files, so only Route B
+takes the tree (Step 3a). Checking out unconditionally here is what made a background
+shepherd yank the user's checkout to the PR branch every 90–270 seconds while doing
+nothing with it: five of the six routes are pure polling.
 
 ---
 
@@ -227,10 +311,12 @@ Note: `CI_UNKNOWN==1` or `THREAD_UNKNOWN==1` skips Route A and falls through to 
 **A2. Escalation guards (after Route A so final-iteration approvals succeed):**
 ```bash
 if [ "$ITER" -ge "$MAX_ITER" ]; then
+  # run the §Tree Lock release block here
   echo "⚠️  Max fix iterations ($MAX_ITER) reached — escalating. Review PR #$PR manually."
   exit 1
 fi
 if [ "$WAIT_ITER" -ge "$MAX_WAIT_ITER" ]; then
+  # run the §Tree Lock release block here
   echo "⚠️  Max wait iterations ($MAX_WAIT_ITER) reached — CI or reviewer appears stuck. Review PR #$PR manually."
   exit 1
 fi
@@ -240,7 +326,8 @@ fi
 thorough automated reviewer routinely takes more than 5 fix rounds; 5 is the minimum
 meaningful budget, so keep `MAX_ITER` at least that high. If the reviewer re-raises the
 same findings unchanged on 2 consecutive passes, stop then regardless of `iter` —
-report **"stuck"** with an analysis of the repeated findings (a stall, not a failure).
+report **"stuck"** with an analysis of the repeated findings (a stall, not a failure),
+running the §Tree Lock release block first.
 Detecting this needs no cross-wakeup state: the full review history is durable on
 GitHub — fetch it read-only with `gh api "repos/$REPO/pulls/$PR/reviews"`, take the
 bot's two most recent reviews (`jq '[.[] | select(.user.type == "Bot")] | .[-2:]'`),
@@ -256,9 +343,12 @@ re-running `/ai-pack:shepherd-pr $PR` to continue.
 **B. Findings to fix** (fix immediately regardless of CI state):
 ```
 IF ACTIONABLE == 1          # inline threads, a review body, or both
+  → Step 3a (take the working tree — back off to route H if unavailable)
   → Steps 4–8 (fix CI if also failing, fix findings, commit, push, reply, resolve)
   → ScheduleWakeup(270s, iter=$((ITER+1)), wait_iter=0)   # reset wait counter after each push
 ```
+Route B is the **only** route that touches the working tree. Everything Routes A, C, D,
+E, F, and G need comes from `gh`.
 `ACTIONABLE` deliberately covers both shapes of reviewer. A thread-posting reviewer
 sets `THREAD_COUNT > 0`; a body-posting reviewer sets `BODY_FINDINGS == 1` with
 `THREAD_COUNT == 0`. Routing on `THREAD_COUNT` alone is what made the second kind
@@ -267,7 +357,7 @@ invisible — see Step 2.
 **D. CI failed — escalate** (before C — fail fast even while other checks still run):
 ```
 IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_FAILING > 0
-  → print CI failure report, stop (no ScheduleWakeup)
+  → release the tree lock, print CI failure report, stop (no ScheduleWakeup)
 ```
 `CI_FAILING` excludes `$REVIEW_GATE_CHECK` by construction (Step 2). That check fails
 by design when the reviewer requests changes, and counting it here produced the exact
@@ -308,7 +398,7 @@ posted for this HEAD yet.
 ```
 IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_UNKNOWN == 0 AND CI_PENDING == 0 AND CI_FAILING == 0
    AND VERDICT is not APPROVED and not PENDING
-  → print REVIEWED-NOT-APPROVED REPORT, stop (no ScheduleWakeup)
+  → release the tree lock, print REVIEWED-NOT-APPROVED REPORT, stop (no ScheduleWakeup)
 ```
 Reached when the reviewer concluded but left nothing this skill can act on — a
 `COMMENTED` verdict with an empty or trivial body, or findings already dispositioned.
@@ -322,6 +412,70 @@ recognise — is terminal-with-nothing-to-do and belongs here. Enumerating the t
 known verdicts instead would let `DISMISSED` match no route at all and exit silently
 with neither a wakeup nor a report, which is the one outcome the state machine must
 never produce.
+
+---
+
+## Step 3a — Take the Working Tree (Route B only)
+
+Route B is the only route that edits files, so this is the only place a checkout
+happens. Run this before Step 4, and bail out to a wakeup rather than forcing the
+issue — contention and a dirty tree are both transient.
+
+```bash
+# Self-contained: re-derives the lock path rather than relying on an earlier shell.
+LOCK="$(git rev-parse --absolute-git-dir)/ai-pack-shepherd.lock"
+LOCK_TTL=1800
+NOW=$(date +%s)
+
+# 1. Is another shepherd holding this tree?
+if [ -f "$LOCK" ]; then
+  read -r L_PR L_RUN L_AT < "$LOCK" 2>/dev/null || { L_PR=""; L_RUN=""; L_AT=0; }
+  L_AT="${L_AT//[^0-9]/}"   # digits only: a CRLF or UTF-16 lock would otherwise make
+  L_AT="${L_AT:-0}"         # the arithmetic below throw, and it throws FAIL-OPEN
+  if [ "$L_RUN" != "$RUN_ID" ] && [ $((NOW - L_AT)) -lt "$LOCK_TTL" ]; then
+    echo "🔒 tree held by another shepherd (PR #${L_PR:-?}, run ${L_RUN:-?}) — backing off"
+    # → ScheduleWakeup(120s, iter=$ITER, wait_iter=$((WAIT_ITER+1)), run=$RUN_ID); stop
+    exit 0
+  fi
+fi
+
+# 2. Never move a tree that has uncommitted work in it.
+if [ -n "$(git status --porcelain)" ]; then
+  echo "🔒 working tree has uncommitted changes — leaving it alone this pass:"
+  git status --porcelain | head -5
+  # → ScheduleWakeup(120s, iter=$ITER, wait_iter=$((WAIT_ITER+1)), run=$RUN_ID); stop
+  exit 0
+fi
+
+# 3. Take the lock (writing it also refreshes our own timestamp), then the tree.
+printf '%s %s %s\n' "$PR" "$RUN_ID" "$NOW" > "$LOCK"
+git checkout "$BRANCH" || {
+  rm -f "$LOCK"   # we just wrote it one line above, so it is unambiguously ours
+  echo "❌ git checkout $BRANCH failed — aborting"
+  exit 1
+}
+echo "🌳 working tree now on $BRANCH (was $(git rev-parse --abbrev-ref '@{-1}' 2>/dev/null || echo 'unknown'))"
+```
+
+Print the offending paths, as above. A tree that is dirty *permanently* — rather than
+because someone is mid-edit — will otherwise burn the whole wait budget and escalate
+with no clue why. The usual cause on Windows is line-ending churn: with
+`core.autocrlf=true` and no `.gitattributes`, `git status --porcelain` can report tracked
+files as modified indefinitely, which this guard reads as a dirty tree and refuses
+forever. Naming the files makes that diagnosable in one glance instead of one hour.
+
+The dirty-tree guard in step 2 is not politeness, it is correctness: `git checkout`
+carries uncommitted changes across branches when it can, and Step 6's `git add` would
+then commit the user's unrelated work into the PR under a "address reviewer feedback"
+message. Refusing to proceed is the only safe reading of a dirty tree.
+
+Step 3a leaves the tree on `$BRANCH` and does **not** restore the previous branch
+afterward. That is deliberate: the shepherd has to commit to `$BRANCH`, and restoring
+between passes would mean checking out twice per fix round — more churn than it saves.
+Say which branch the tree is on, once, and leave it there.
+
+**If a thread fetch or CI query needs no tree, do not come here.** Routes A, C, D, E, F,
+and G all skip Step 3a entirely.
 
 ---
 
@@ -477,7 +631,7 @@ After fixing threads and pushing (route B):
 ScheduleWakeup(
   delaySeconds: 270,
   reason: "waiting for CI after push to PR #$PR (iter $((ITER+1))/$MAX_ITER)",
-  prompt: "/ai-pack:shepherd-pr $PR iter=$((ITER+1)) wait_iter=0"
+  prompt: "/ai-pack:shepherd-pr $PR iter=$((ITER+1)) wait_iter=0 run=$RUN_ID"
 )
 ```
 
@@ -487,7 +641,7 @@ For route C (CI in progress) — increments wait_iter only, not iter:
 ScheduleWakeup(
   delaySeconds: 120,
   reason: "CI still running on PR #$PR (wait $((WAIT_ITER+1))/$MAX_WAIT_ITER)",
-  prompt: "/ai-pack:shepherd-pr $PR iter=$ITER wait_iter=$((WAIT_ITER+1))"
+  prompt: "/ai-pack:shepherd-pr $PR iter=$ITER wait_iter=$((WAIT_ITER+1)) run=$RUN_ID"
 )
 ```
 
@@ -497,7 +651,7 @@ For route E (CI passed, waiting for reviewer verdict) — increments wait_iter o
 ScheduleWakeup(
   delaySeconds: 90,
   reason: "waiting for reviewer to post threads on PR #$PR (wait $((WAIT_ITER+1))/$MAX_WAIT_ITER)",
-  prompt: "/ai-pack:shepherd-pr $PR iter=$ITER wait_iter=$((WAIT_ITER+1))"
+  prompt: "/ai-pack:shepherd-pr $PR iter=$ITER wait_iter=$((WAIT_ITER+1)) run=$RUN_ID"
 )
 ```
 
@@ -507,9 +661,26 @@ For route F (thread or CI fetch failed — retry) — increments wait_iter only:
 ScheduleWakeup(
   delaySeconds: 120,
   reason: "thread or CI fetch failed on PR #$PR — retrying (wait $((WAIT_ITER+1))/$MAX_WAIT_ITER)",
-  prompt: "/ai-pack:shepherd-pr $PR iter=$ITER wait_iter=$((WAIT_ITER+1))"
+  prompt: "/ai-pack:shepherd-pr $PR iter=$ITER wait_iter=$((WAIT_ITER+1)) run=$RUN_ID"
 )
 ```
+
+For route H (Step 3a could not take the tree — held by another shepherd, or dirty) —
+increments wait_iter only, so contention cannot spin forever:
+
+```
+ScheduleWakeup(
+  delaySeconds: 120,
+  reason: "working tree unavailable for PR #$PR fixes — retrying (wait $((WAIT_ITER+1))/$MAX_WAIT_ITER)",
+  prompt: "/ai-pack:shepherd-pr $PR iter=$ITER wait_iter=$((WAIT_ITER+1)) run=$RUN_ID"
+)
+```
+
+`iter` deliberately does **not** advance here: no fix was attempted, so this pass must
+not consume a fix round. `wait_iter` does advance, which is what bounds it — a tree held
+for good (a shepherd someone abandoned without the lock ageing out, a tree left dirty
+for an hour) exhausts `MAX_WAIT_ITER` and escalates to the user instead of looping
+silently.
 
 ---
 
@@ -647,14 +818,18 @@ Stop and report (no ScheduleWakeup) if:
 | `Claude PR Review` check stuck IN_PROGRESS > 10 min | Ask user to check workflow logs |
 | Verdict is `DISMISSED` after 2 passes | Ask user — bot may be broken |
 | `WAITING` check detected | Halt with environment-approval message (handled in Step 2) |
+| Working tree unavailable (lock held by another shepherd, or uncommitted changes) `MAX_WAIT_ITER` times | Route H never advances `iter`, so this surfaces as the wait-iteration escalation: report that fixes could not be applied and name the cause — a lock file older than `LOCK_TTL` means an abandoned shepherd and can be deleted; a dirty tree needs the user to commit or stash |
 
 ---
 
 ## Constraints
 
 - Never force-push. Use `git push` only.
+- **Never check out anything outside Route B.** The polling routes must leave the user's
+  working tree exactly as they found it — they have no reason to read it.
 - At most two commits per iteration: one for CI failures (Step 4) and one for thread
   fixes (Step 6). When there are no CI failures, only the Step-6 commit is created.
 - Do not modify test expectations unless the reviewer explicitly requested it.
 - Do not add features — only fix what CI or the reviewer flagged.
-- Stay on the PR branch throughout. Never switch to main.
+- Once Route B has taken the tree, stay on the PR branch. Never switch to main.
+- Hold the tree lock only while fixing. Release it on every terminal route.
