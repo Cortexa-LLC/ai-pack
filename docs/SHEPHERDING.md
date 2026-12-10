@@ -164,6 +164,40 @@ lean on CI instead.
 
 ---
 
+## Waiting for GitHub
+
+Two of the three variants block while they wait, and both now wait on an **event**
+rather than a poll where the CLI supports it:
+
+| Variant | How it waits | Why |
+|---|---|---|
+| Agent | `wait_for_pr_event` — `gh event listen`, falling back to a 30s poll | It blocks by design, so an event wait is strictly cheaper than a poll: it returns within seconds of a check suite finishing or a review posting. |
+| Workflow | `gh event listen` for `review.submitted.v1`, falling back to `gh run watch` | Same, and it no longer depends on locating the review workflow run before it exists. |
+| Skill | **`ScheduleWakeup`, unchanged** | See below. This is deliberate. |
+
+**The skill must not use `gh event listen`, and this is a non-goal rather than an
+oversight.** `gh event listen` blocks, and the skill exists precisely so that nothing
+blocks: one pass per invocation, then it ends its turn so the main session stays
+responsive. Blocking inside it would destroy the only property that distinguishes it
+from the agent. Its 90/120/270s wakeup delays stay as they are.
+
+**The event is a wake-up, not the answer.** Every wait path — a real event, a timeout,
+a reconnect gap, a subscription that is not enabled, a `gh` too old to know the command
+— converges on the same unconditional state read. Four properties of the stream force
+that discipline: earlier events are never replayed (attach, *then* read state); delivery
+is at-least-once (so duplicates must be harmless); one event is one check suite rather
+than all of CI (so `gh pr checks` is still the source of truth); and a broken stream
+reconnects without delivering what it missed (so every wait passes `--timeout`, whose
+**status 8** means "nothing arrived", not failure).
+
+Event subscriptions are in preview and may not be enabled for a given account, so the
+poll fallback is load-bearing — the same graceful-degradation posture the plugin takes
+for absent `kg__*` tools. The fallback also sleeps before returning: an unavailable
+subscription that returned immediately would turn the caller's bounded loop into a
+busy-spin. `tests/shepherd-events/run.sh` drives all four paths against a stubbed `gh`.
+
+---
+
 ## Keeping the variants honest
 
 `plugin/skills/shepherd-pr/SKILL.md` and `plugin/agents/pr-shepherd.md` are **parallel

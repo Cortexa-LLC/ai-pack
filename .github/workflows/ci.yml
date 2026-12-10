@@ -245,3 +245,13 @@ jobs:
       # fixture repo with its own git identity, so it needs no git config here.
       - name: Run tests/shepherd-lock/run.sh
         run: bash tests/shepherd-lock/run.sh
+
+  shepherd-events:
+    name: Shepherd event-wait harness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Drives the shipped wait_for_pr_event helper against a stubbed `gh`, so it
+      # needs no GitHub credentials and makes no network calls.
+      - name: Run tests/shepherd-events/run.sh
+        run: bash tests/shepherd-events/run.sh
