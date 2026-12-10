@@ -26,13 +26,15 @@ for the manifest version.
 
 ### Added
 
-- `tests/shepherd-events/run.sh` — 25 assertions. It extracts the shipped
+- `tests/shepherd-events/run.sh` — 28 assertions. It extracts the shipped
   `wait_for_pr_event` helper by content and drives all four wait paths against a
   stubbed `gh`: an event, a timeout (status 8), a disabled preview subscription, and a
   `gh` too old to know the command. Every path must return 0, because the event is a
   wake-up and never the answer; the two fallback paths must also sleep, since an
   unavailable subscription that returned immediately would turn the caller's bounded
-  loop into a busy-spin.
+  loop into a busy-spin. It also asserts the helper re-derives `PR_URL` itself, since
+  an empty `--resource` would degrade to a poll silently and the feature would look
+  present without ever being used.
 
 ## [3.5.0] — 2026-12-09
 

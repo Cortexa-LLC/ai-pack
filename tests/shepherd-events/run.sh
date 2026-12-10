@@ -48,7 +48,7 @@ if ! grep -q 'wait_for_pr_event() {' "$WORK/wait_lib.sh"; then
 fi
 # A snippet that lost its timeout or its status-8 arm would pass the behavioural
 # tests below against a stub while failing in production, so assert the shape.
-for needle in '--timeout "$TMO"' '8)' 'POLL_SECS:-30'; do
+for needle in '--timeout "$TMO"' '8)' 'POLL_SECS:-30' 'PR_URL:-'; do
   if ! grep -qF -- "$needle" "$WORK/wait_lib.sh"; then
     echo "  FAIL extraction: shipped helper is missing '$needle'"
     exit 1
@@ -67,6 +67,9 @@ printf '%s\n' "$*" >> "${GH_ARGV_LOG:?}"
 # NB: the availability probe is `gh event listen --help`, so the --help case has
 # to be matched on the whole argv, not on $2.
 case "$*" in
+  "pr view"*)
+    echo "https://github.com/o/r/pull/42"
+    exit 0 ;;
   "event listen --help")
     [ "${GH_MODE}" = "unsupported" ] && exit 1
     exit 0 ;;
@@ -133,6 +136,14 @@ GH_MODE=event GH_ARGV_LOG="$WORK/log5" wait_for_pr_event "$EV_REVIEW" 15m > /dev
 chk "passes --resource \$PR_URL" "$(grep -c -- "--resource $PR_URL" "$WORK/log5")" "1"
 chk "passes the event type" "$(grep -c -- "--event $EV_REVIEW" "$WORK/log5")" "1"
 chk "passes --timeout" "$(grep -c -- '--timeout 15m' "$WORK/log5")" "1"
+
+echo "E6 PR_URL unset in a fresh shell -> re-derived, not silently dropped"
+unset PR_URL
+GH_MODE=event GH_ARGV_LOG="$WORK/log6" PR=42 wait_for_pr_event "$EV_CHECK" 5m > /dev/null 2>&1
+chk "derived it from gh" "$(grep -c -- 'pr view 42 --json url' "$WORK/log6")" "1"
+chk "resource is not empty" "$(grep -c -- '--resource https://' "$WORK/log6")" "1"
+chk "no empty --resource" "$(grep -c -- '--resource --event' "$WORK/log6")" "0"
+PR_URL="https://github.com/o/r/pull/42"
 echo
 
 # ------------------------------------------------------------- shipped text

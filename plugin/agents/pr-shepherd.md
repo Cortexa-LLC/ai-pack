@@ -259,13 +259,19 @@ it: `gh event listen` returns within seconds of a check suite completing or a re
 posting, instead of up to a full poll interval later.
 
 Define this helper in the same `Bash` invocation that uses it — each call is a fresh
-shell, so a helper defined in an earlier step is gone by the next one.
+shell, so a helper defined in an earlier step is gone by the next one. `$PR` is the
+only thing it needs from startup: it re-derives `$PR_URL` itself, because an empty
+`--resource` degrades to a poll without saying so.
 
 ```bash
 # Wait for one PR event. Event-driven where available, polling where it is not.
 # It decides NOTHING: the caller always re-reads state afterwards.
 wait_for_pr_event() {
   EV="$1"; TMO="${2:-5m}"
+  # Self-contained: re-derive PR_URL rather than trusting an earlier shell. An empty
+  # --resource makes gh fail, which degrades to a poll SILENTLY -- the feature would
+  # look present and never once be used.
+  [ -n "${PR_URL:-}" ] || PR_URL=$(gh pr view "$PR" --json url -q .url)
   if gh event listen --help > /dev/null 2>&1; then
     gh event listen --resource "$PR_URL" --event "$EV" --timeout "$TMO" > /dev/null 2>&1
     case $? in
