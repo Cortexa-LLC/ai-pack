@@ -1,0 +1,1 @@
+"use strict";(Array.isArray(globalThis.webpackChunkai_pack_docs)?globalThis.webpackChunkai_pack_docs:globalThis.webpackChunkai_pack_docs=[]).push([[7089],{7089(a,c,s){s.d(c,{createArchitectureServices:()=>e.S});var e=s(5796);s(4954)}}]);
