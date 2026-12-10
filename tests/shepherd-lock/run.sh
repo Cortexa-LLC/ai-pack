@@ -212,7 +212,11 @@ chk "names the paths" "$([ "$(printf '%s' "$out" | grep -c ' f$')" -ge 1 ] && ec
 echo "A6 lock released mid-wait -> acquires on a later poll"
 reset_repo; printf '99 agB %s\n' "$(date +%s)" > "$LOCK"; RUN_ID=agA
 ( sleep 1; rm -f "$LOCK" ) &
-TEST_DEADLINE=8 take_tree >/dev/null 2>&1; rc=$?
+# Set it plainly rather than as `TEST_DEADLINE=8 take_tree`: a var assignment
+# prefixed to a FUNCTION call persists after the call in bash but not in every
+# shell, and this harness is meant to run under Git Bash too.
+TEST_DEADLINE=8
+take_tree >/dev/null 2>&1; rc=$?
 wait 2>/dev/null
 chk "rc" "$rc" "0"
 chk "ours" "$(cut -d' ' -f2 < "$LOCK")" "agA"
