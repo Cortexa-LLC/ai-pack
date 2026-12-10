@@ -233,3 +233,15 @@ jobs:
         run: |
           npm install
           npm run build
+
+  shepherd-lock:
+    name: Shepherd tree-lock harness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The harness extracts the shell snippets out of the shipped markdown and
+      # runs them, so it fails when an edit to plugin/agents/pr-shepherd.md or
+      # plugin/skills/shepherd-pr/SKILL.md breaks a lock path. It builds its own
+      # fixture repo with its own git identity, so it needs no git config here.
+      - name: Run tests/shepherd-lock/run.sh
+        run: bash tests/shepherd-lock/run.sh

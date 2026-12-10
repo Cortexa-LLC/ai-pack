@@ -49,8 +49,102 @@ BRANCH=$(gh pr view "$PR" --json headRefName -q .headRefName)
 # every CI-health query below excludes it by name and lets VERDICT carry its meaning.
 # Override in a consumer repo whose gate check is named differently (issue #30).
 REVIEW_GATE_CHECK="${REVIEW_GATE_CHECK:-Claude verdict}"
-git checkout "$BRANCH"
+
+# This shepherd's identity and the tree lock it keys on (see §Working Tree Discipline).
+RUN_ID="agent-$(date +%s)-$$"
+LOCK="$(git rev-parse --absolute-git-dir)/ai-pack-shepherd.lock"
+LOCK_TTL=1800   # 30 min
 ```
+
+**Do not check out `$BRANCH` here.** Startup resolves identifiers only; every value
+above comes from `gh`, which queries GitHub and never reads the working tree. The
+checkout belongs to the steps that actually edit files — Step 2 and Step 4 — and is
+taken through `take_tree` (see §Working Tree Discipline). You may run for 45 minutes
+polling CI; checking out at startup parks the user's tree on the PR branch for that
+whole time with nothing to show for it.
+
+---
+
+## Working Tree Discipline
+
+You share one working tree with the user and with any other shepherd. Two rules:
+
+1. **Only the fix steps touch it.** Step 1 (wait for CI), Step 3 (fetch threads), Step 6
+   (reply and resolve), and Step 7 (done check) are pure `gh` queries — never check out,
+   never `git stash`, never clean. Step 2 and Step 4 edit files, Step 5 commits: those
+   call `take_tree` first.
+2. **Take it under a lock.** The lock lives in `.git/` so it is invisible to
+   `git status` and survives process exit; it records a `RUN_ID` rather than a PID so a
+   wakeup-driven skill shepherd in the same tree is reentrant for itself and exclusive
+   against you. Age is the only staleness test — `LOCK_TTL` seconds.
+
+Each `Bash` call is a fresh shell, so **define these two helpers in the same call that
+uses them** — paste the block, then call the function, in one invocation. A
+`release_tree` that fails with "command not found" leaves the lock behind and blocks
+the next shepherd for the full `LOCK_TTL`.
+
+```bash
+LOCK="${LOCK:-$(git rev-parse --absolute-git-dir)/ai-pack-shepherd.lock}"
+LOCK_TTL="${LOCK_TTL:-1800}"
+
+take_tree() {
+  # Idempotent: a no-op once we hold the lock and are on the branch.
+  if [ "$(git rev-parse --abbrev-ref HEAD)" = "$BRANCH" ] && [ -f "$LOCK" ]; then
+    read -r _ L_RUN _ < "$LOCK" 2>/dev/null || L_RUN=""
+    if [ "$L_RUN" = "$RUN_ID" ]; then
+      printf '%s %s %s\n' "$PR" "$RUN_ID" "$(date +%s)" > "$LOCK"   # refresh
+      return 0
+    fi
+  fi
+
+  DEADLINE=$(($(date +%s) + 900))   # bounded 15-min wait, per §Run to Completion
+  while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+    NOW=$(date +%s)
+    HELD=0
+    if [ -f "$LOCK" ]; then
+      read -r L_PR L_RUN L_AT < "$LOCK" 2>/dev/null || { L_PR=""; L_RUN=""; L_AT=0; }
+      L_AT="${L_AT//[^0-9]/}"   # digits only — a CRLF/UTF-16 lock makes the arithmetic
+      L_AT="${L_AT:-0}"         # below throw, and it throws FAIL-OPEN (steals the tree)
+      if [ "$L_RUN" != "$RUN_ID" ] && [ $((NOW - L_AT)) -lt "$LOCK_TTL" ]; then
+        echo "🔒 tree held by another shepherd (PR #${L_PR:-?}) — waiting 30s"
+        HELD=1
+      fi
+    fi
+    if [ "$HELD" -eq 0 ] && [ -n "$(git status --porcelain)" ]; then
+      echo "🔒 working tree has uncommitted changes — waiting 30s:"
+      git status --porcelain | head -5
+      HELD=1
+    fi
+    if [ "$HELD" -eq 0 ]; then
+      printf '%s %s %s\n' "$PR" "$RUN_ID" "$NOW" > "$LOCK"
+      git checkout "$BRANCH" || { rm -f "$LOCK"; echo "❌ checkout $BRANCH failed"; return 1; }
+      echo "🌳 working tree on $BRANCH"
+      return 0
+    fi
+    sleep 30
+  done
+  echo "⛔ could not take the working tree within 15 min — report blocked, do not force it"
+  return 1
+}
+
+release_tree() {
+  [ -f "$LOCK" ] || return 0
+  read -r _ L_RUN _ < "$LOCK" 2>/dev/null || return 0
+  [ "$L_RUN" = "$RUN_ID" ] && rm -f "$LOCK"
+  return 0
+}
+```
+
+The dirty-tree wait is correctness, not courtesy: `git checkout` carries uncommitted
+changes across branches when it can, and Step 5's `git add` would then sweep the user's
+unrelated work into a commit labelled "address reviewer feedback".
+
+`take_tree` returning non-zero is a **blocker, not a failure to route around** — write
+the completion report with the tree contention named as the blocker. Never force a
+checkout, never stash the user's work to get past it.
+
+Call `release_tree` once, immediately before writing your completion report, on every
+exit path: merge-ready, blocked, stuck, and iteration-budget-exhausted alike.
 
 ---
 
@@ -65,7 +159,7 @@ You are a spawned subagent: there is no wakeup mechanism for you. If you end you
 - **Never** end your turn because the next input is an expected future event — a CI run
   finishing, an auto-review posting after a push, a check turning green. Wait for it
   **synchronously inside your turn** and then continue the loop: foreground
-  `gh run watch <RUN_ID>` and `gh pr checks "$PR" --watch` block until done, and the
+  `gh run watch <CI_RUN_ID>` and `gh pr checks "$PR" --watch` block until done, and the
   Step 1 sleep loop covers anything they don't. This applies equally to waiting for an
   automated reviewer: after a push, if the verdict on HEAD is still PENDING, poll the
   verdict/thread queries in the same bounded sleep loop until the fresh review lands.
@@ -135,19 +229,23 @@ kg__add_observation({entity_id: "<id>", content:
 ## Loop Structure
 
 ```
-1. Wait for CI       — poll until all checks reach terminal state
-2. Fix CI failures   — read logs, fix root cause, commit, push
-3. Fetch threads     — query unresolved threads + HEAD-scoped bot verdict
-4. Fix threads       — BLOCKING: must fix; SUGGESTION: fix if ≤ 5 lines
+1. Wait for CI       — poll until all checks reach terminal state        [no tree]
+2. Fix CI failures   — take_tree, read logs, fix root cause, commit, push
+3. Fetch threads     — query unresolved threads + HEAD-scoped bot verdict [no tree]
+4. Fix threads       — take_tree; BLOCKING: must fix; SUGGESTION: fix if ≤ 5 lines
 5. Commit + push     — one commit covering all thread fixes this iteration
-6. Reply + resolve   — post reply (with $NEW_SHA) then resolve each thread
+6. Reply + resolve   — post reply (with $NEW_SHA) then resolve each thread [no tree]
 7. Done check        — all SUCCESS + 0 open threads + no body findings + verdict == APPROVED
                        (two things that are NOT failures: the review gate check fails
                        BY DESIGN on changes-requested, and COMMENTED/CHANGES_REQUESTED
                        are terminal verdicts — fix their findings, never poll them)
-   YES → write report, exit
+   YES → release_tree, write report, exit                                [no tree]
    NO  → write state, go to step 1
 ```
+
+Steps marked `[no tree]` must not check out anything. On an iteration where CI is green
+and the reviewer has posted nothing actionable, the shepherd completes a whole lap
+without touching the working tree at all.
 
 ---
 
@@ -171,6 +269,9 @@ fi
 
 ## Step 2 — Fix CI Failures
 
+Identify the failures first — that is a `gh` query. Call `take_tree` only once you have
+a failure that needs a file changed, and abort the iteration as blocked if it fails.
+
 ```bash
 # Exclude $REVIEW_GATE_CHECK: a changes-requested verdict makes it FAILURE by design,
 # and diagnosing it as broken CI burns an iteration on a check that is working.
@@ -184,15 +285,19 @@ For each failure, get the run log. `--workflow` expects the workflow filename (e
 `ci.yml`; use `ci` or `ci.yml` as the argument:
 
 ```bash
-RUN_ID=$(gh run list --branch "$BRANCH" --workflow "<workflow-file.yml>" \
+CI_RUN_ID=$(gh run list --branch "$BRANCH" --workflow "<workflow-file.yml>" \
   --json databaseId,conclusion \
   --jq '[.[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "action_required" or .conclusion == "startup_failure" or .conclusion == "error")] | first | .databaseId')
-if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+if [ -z "$CI_RUN_ID" ] || [ "$CI_RUN_ID" = "null" ]; then
   echo "No matching run found — skipping log fetch"
 else
-  gh run view "$RUN_ID" --log-failed 2>&1 | head -150
+  gh run view "$CI_RUN_ID" --log-failed 2>&1 | head -150
 fi
 ```
+
+`CI_RUN_ID` is a GitHub Actions run id, and is deliberately **not** named `RUN_ID`:
+that name holds this shepherd's lock identity for the whole run, and overwriting it
+would strand the tree lock for its full TTL and lock out the next pass.
 
 **Fix matrix:**
 
@@ -298,6 +403,10 @@ Do not re-raise issues that are already resolved.
 
 Fix strategy: workflow/config/markdown → fix directly; application code → delegate to
 engineer (see §Delegation).
+
+`take_tree || { report blocked; exit }` before the first edit of this step — including
+before spawning an engineer, since the engineer edits the same tree. Triage and replies
+that change no files need no tree.
 
 ---
 
@@ -491,6 +600,12 @@ If the engineer delegation fails, leave the thread open — it will be retried n
 ---
 
 ## Constraints
+
+- **Never check out outside `take_tree`.** Steps 1, 3, 6, and 7 leave the user's working
+  tree exactly as they found it.
+- Never `git stash`, `git clean`, or force a checkout to get past a dirty tree. Wait,
+  then report blocked.
+- Release the tree lock before writing the completion report, on every exit path.
 
 - Never force-push. Use `git push` only.
 - At most two commits per iteration: one for CI failures (Step 2) and one for thread

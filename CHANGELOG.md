@@ -9,6 +9,56 @@ truth for the current version. The `VERSION` file is a one-line mirror of it, an
 CI (`release-consistency`) fails if they disagree or if this file lacks an entry
 for the manifest version.
 
+## [3.5.0] — 2026-12-09
+
+### Fixed
+
+- **The shepherd hijacked the user's working tree on every polling pass** (both the
+  skill and the agent). Step 1 ran `git checkout "$BRANCH"` unconditionally, before any
+  state had even been fetched — but of the seven routes, only Route B edits files.
+  Routes A, C, D, E, F, and G are pure `gh` queries: every value they need, including
+  `BRANCH` and `HEAD_SHA`, comes from GitHub rather than from the tree. A wakeup-driven
+  skill shepherd therefore yanked the checkout to the PR branch every 90–270 seconds to
+  do nothing with it, and a spawned agent parked it there for a 45-minute run. The
+  checkout now lives where the edits are: Step 3a in the skill (Route B only) and
+  `take_tree` in the agent (Steps 2, 4, and 5 only). An iteration that finds CI green
+  and nothing actionable now completes without touching the tree at all.
+- **The CI log-fetch snippet no longer shadows the lock identity.** Both files already
+  used `RUN_ID` for a GitHub Actions run id; the new lock keys on `RUN_ID` as the
+  shepherd's own identity. Since the lock helpers are meant to be defined and called in
+  one `Bash` invocation, the CI variable could overwrite the identity and leave the lock
+  unreleasable for its full TTL. The CI one is now `CI_RUN_ID`, and the harness fails if
+  either file ever assigns `RUN_ID` from a `gh` command again.
+
+### Added
+
+- **A durable tree lock, so two shepherds cannot hold one checkout.** The lock file
+  lives in `.git/` — invisible to `git status`, never committed, not wiped by a
+  checkout — and records a `RUN_ID` rather than a PID. That matters because the skill is
+  wakeup-driven: between passes no process of ours is alive, so a PID- or `flock`-based
+  lock would read as abandoned on every re-entry. Keying on `RUN_ID` instead of `PR`
+  also keeps a *second* shepherd started against the same PR from interleaving commits
+  with the first. The skill threads its `RUN_ID` through every `ScheduleWakeup` as
+  `run=ID`; the agent mints one per run. Staleness is by age alone (`LOCK_TTL`, 30 min),
+  so a shepherd that dies mid-fix needs no reaper and no crash handler. The skill and
+  the agent share the lock format, so the two exclude each other in a shared tree.
+- **A dirty-tree guard on the fix path.** `git checkout` carries uncommitted changes
+  across branches when it can, and the fix step's `git add` would then sweep the user's
+  unrelated work into a commit labelled "address reviewer feedback". Both variants now
+  refuse to take a tree with uncommitted changes. This is correctness, not courtesy.
+- **Route H in the skill** — the working tree was unavailable (held, or dirty). It
+  advances `wait_iter` but deliberately **not** `iter`, because no fix was attempted and
+  a contended pass must not consume a fix round; a tree held for good still escalates to
+  the user via `MAX_WAIT_ITER` rather than looping silently. The agent, which cannot
+  schedule a wakeup, instead waits in a bounded 15-minute loop and then reports blocked.
+  Neither variant ever stashes, cleans, or forces a checkout to get past contention.
+- `docs/SHEPHERDING.md` gains a **Working tree discipline** section covering the guards,
+  why the lock must outlive a process, and two things worth knowing before reaching for
+  worktree isolation: a repo that *tracks* a symlink cannot be checked out into a fresh
+  worktree on stock Windows (the same failure breaks a plain `git clone` there), and a
+  fresh worktree starts without anything gitignored, so a verification command living in
+  a `.venv` needs an explicit bootstrap or must lean on CI.
+
 ## [3.4.0] — 2026-08-29
 
 ### Fixed

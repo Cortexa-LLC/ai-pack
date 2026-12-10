@@ -36,6 +36,9 @@ guard, and the escalation table.
 **Trade-off:** completion depends on wakeups firing and on the model following the
 route table each pass. Nothing in the runtime forces the next round to happen.
 
+Because it re-enters fresh on every wakeup, this is the variant that most needs the
+tree lock to be durable rather than process-scoped — see §Working tree discipline.
+
 ### Agent — `ai-pack:pr-shepherd` (`plugin/agents/pr-shepherd.md`)
 
 A **delegated worker**, spawned via the `Agent` tool. It runs the same state machine
@@ -117,6 +120,47 @@ reviewer had not cited.
 and the hard cap are all unexercised, and no `stuck` or `blocked-on-owner` outcome has
 been observed. The claim that the loop cannot be abandoned is sound by construction,
 but a PR needing three or more rounds is what would demonstrate the budget machinery.
+
+---
+
+## Working tree discipline
+
+All three variants run against a checkout somebody else may be using. The rule is the
+same everywhere: **only the fix path touches the working tree.**
+
+The skill and the agent each poll far more often than they fix — waiting for CI, waiting
+for the reviewer, retrying a failed fetch — and none of those routes reads a file. Every
+value they need comes from `gh`, which queries GitHub. Checking out up front, as both
+did before 3.5.0, parked the user's tree on the PR branch for the entire run and, in the
+skill's case, re-yanked it every 90–270 seconds to do nothing with it.
+
+So the checkout moved to where the edits are: Step 3a in the skill (Route B only), and
+`take_tree` in the agent (Steps 2, 4, and 5 only). Both guard it the same way:
+
+| Guard | Why |
+|---|---|
+| Lock file in `.git/`, keyed by `RUN_ID` | Invisible to `git status`, survives process exit, and is reentrant for its own owner — the skill re-enters fresh on every wakeup with no process alive in between, so a PID or `flock` lock would read as abandoned every time. Keyed by `RUN_ID` rather than `PR` so a *second* shepherd on the same PR is still excluded. |
+| Staleness by age only (`LOCK_TTL`, 30 min) | A shepherd that dies mid-fix leaves a lock behind. Ageing it out needs no reaper process and no crash handler. |
+| Refuse a dirty tree | `git checkout` carries uncommitted changes across branches when it can, and the fix step's `git add` would then commit the user's unrelated work under "address reviewer feedback". This is correctness, not courtesy. |
+
+Contention is transient, so neither variant forces the issue: the skill backs off to a
+wakeup (Route H, which advances `wait_iter` but **not** `iter`, since no fix was
+attempted), and the agent waits in a bounded 15-minute loop and then reports blocked.
+Neither stashes, cleans, or force-checks-out, ever.
+
+The skill and the agent share the lock format deliberately, so the two exclude each
+other in a tree where both are running.
+
+The workflow variant needs none of this: it passes `isolation: 'worktree'` to its round
+agent, which gets its own tree and an alias branch. Worth knowing before you reach for
+worktree isolation elsewhere, though — a repo that **tracks a symlink** cannot be
+checked out into a fresh worktree on stock Windows (`unable to create symlink …:
+Permission denied`), because symlink creation there needs Developer Mode or elevation.
+The same failure hits a plain `git clone`, so it is a portability bug in the target
+repo rather than anything shepherd-specific. A fresh worktree also starts without
+anything gitignored — virtualenvs, local overlays, `CLAUDE.local.md` — so a shepherd
+whose verification command lives in a `.venv` needs an explicit bootstrap step or must
+lean on CI instead.
 
 ---
 
