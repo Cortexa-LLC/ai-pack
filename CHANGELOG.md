@@ -9,6 +9,33 @@ truth for the current version. The `VERSION` file is a one-line mirror of it, an
 CI (`release-consistency`) fails if they disagree or if this file lacks an entry
 for the manifest version.
 
+## [3.6.0] — 2026-12-10
+
+### Changed
+
+- **The shepherd agent and workflow now wait on GitHub events instead of polling.**
+  `gh event listen` returns within seconds of a check suite completing or a review
+  posting, where the agent's CI loop previously slept 30s between reads and the
+  workflow had to locate the auto-review's workflow run before it could block on it.
+  The agent gains a `wait_for_pr_event` helper (§Waiting for GitHub); the workflow
+  prefers `review.submitted.v1` and keeps `gh run watch` as its fallback.
+- **The skill deliberately keeps `ScheduleWakeup`.** `gh event listen` blocks, and the
+  skill exists so that nothing blocks: one pass per invocation, then it ends its turn.
+  This is recorded as a non-goal in `docs/SHEPHERDING.md`, and a test asserts the skill
+  contains no `gh event listen`, so it is not "fixed" by a later pass.
+
+### Added
+
+- `tests/shepherd-events/run.sh` — 28 assertions. It extracts the shipped
+  `wait_for_pr_event` helper by content and drives all four wait paths against a
+  stubbed `gh`: an event, a timeout (status 8), a disabled preview subscription, and a
+  `gh` too old to know the command. Every path must return 0, because the event is a
+  wake-up and never the answer; the two fallback paths must also sleep, since an
+  unavailable subscription that returned immediately would turn the caller's bounded
+  loop into a busy-spin. It also asserts the helper re-derives `PR_URL` itself, since
+  an empty `--resource` would degrade to a poll silently and the feature would look
+  present without ever being used.
+
 ## [3.5.0] — 2026-12-09
 
 ### Fixed

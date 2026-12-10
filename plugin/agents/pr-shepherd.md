@@ -44,6 +44,7 @@ REPO=<owner>/<repo>
 OWNER="${REPO%/*}"
 REPO_NAME="${REPO#*/}"
 BRANCH=$(gh pr view "$PR" --json headRefName -q .headRefName)
+PR_URL=$(gh pr view "$PR" --json url -q .url)   # the --resource for `gh event listen`
 # Name of the CI check that mirrors the auto-reviewer's verdict. It FAILS BY DESIGN
 # when the reviewer requests changes — that is the gate working, not broken CI — so
 # every CI-health query below excludes it by name and lets VERDICT carry its meaning.
@@ -158,11 +159,13 @@ You are a spawned subagent: there is no wakeup mechanism for you. If you end you
   as needed).
 - **Never** end your turn because the next input is an expected future event — a CI run
   finishing, an auto-review posting after a push, a check turning green. Wait for it
-  **synchronously inside your turn** and then continue the loop: foreground
-  `gh run watch <CI_RUN_ID>` and `gh pr checks "$PR" --watch` block until done, and the
-  Step 1 sleep loop covers anything they don't. This applies equally to waiting for an
-  automated reviewer: after a push, if the verdict on HEAD is still PENDING, poll the
-  verdict/thread queries in the same bounded sleep loop until the fresh review lands.
+  **synchronously inside your turn** and then continue the loop: `wait_for_pr_event`
+  (see §Waiting for GitHub) blocks on the event stream and falls back to a poll, and
+  foreground `gh run watch <CI_RUN_ID>` or `gh pr checks "$PR" --watch` block until
+  done. This applies equally to waiting for an automated reviewer: after a push, if the
+  verdict on HEAD is still PENDING, wait on
+  `com.github.pull_request.review.submitted.v1` inside the same bounded loop and
+  re-query the verdict and threads after each wake-up, until the fresh review lands.
 - **Named anti-pattern — the phantom watcher.** Observed in production: the shepherd
   pushed a fix round, then ended its turn with "the background watcher will re-invoke
   me when it completes; standing by." There is no watcher. Nothing re-invokes a
@@ -249,6 +252,62 @@ without touching the working tree at all.
 
 ---
 
+## Waiting for GitHub
+
+You block by design, so wait on an **event** rather than a poll where the CLI supports
+it: `gh event listen` returns within seconds of a check suite completing or a review
+posting, instead of up to a full poll interval later.
+
+Define this helper in the same `Bash` invocation that uses it — each call is a fresh
+shell, so a helper defined in an earlier step is gone by the next one. `$PR` is the
+only thing it needs from startup: it re-derives `$PR_URL` itself, because an empty
+`--resource` degrades to a poll without saying so.
+
+```bash
+# Wait for one PR event. Event-driven where available, polling where it is not.
+# It decides NOTHING: the caller always re-reads state afterwards.
+wait_for_pr_event() {
+  EV="$1"; TMO="${2:-5m}"
+  # Self-contained: re-derive PR_URL rather than trusting an earlier shell. An empty
+  # --resource makes gh fail, which degrades to a poll SILENTLY -- the feature would
+  # look present and never once be used.
+  [ -n "${PR_URL:-}" ] || PR_URL=$(gh pr view "$PR" --json url -q .url)
+  if gh event listen --help > /dev/null 2>&1; then
+    gh event listen --resource "$PR_URL" --event "$EV" --timeout "$TMO" > /dev/null 2>&1
+    case $? in
+      0) echo "📣 event: ${EV##*.pull_request.}" ;;
+      8) echo "⏳ no event within $TMO" ;;
+      *) echo "📴 event stream unavailable — falling back to a poll"
+         sleep "${POLL_SECS:-30}" ;;   # the sleep matters: without it an
+                                       # unavailable subscription busy-spins
+    esac
+  else
+    sleep "${POLL_SECS:-30}"
+  fi
+  return 0
+}
+```
+
+**The event is a wake-up, not the answer.** Every path through that helper — a real
+event, a timeout, a reconnect gap, a disabled subscription, a `gh` too old to know the
+command — returns 0 and tells you nothing about the PR. Correctness therefore lives in
+the caller's state read, which runs unconditionally, and the change is safe even where
+events never work. Four properties of the event stream make that non-negotiable:
+
+| Property | Consequence for you |
+|---|---|
+| Earlier events are never replayed | Attach, **then** read state. A review can post between your read and your wait. |
+| Delivery is at-least-once | Handle duplicates. Re-reading state after each event gives you that free. |
+| One event is one check suite, not all of CI | Re-run `gh pr checks` after each event; never treat one event as "CI is done". |
+| A broken stream reconnects, dropping what it missed | Always pass `--timeout`, and treat its **status 8** as "nothing arrived", never as failure. |
+
+Event subscriptions are in preview and may not be enabled for an account, so the
+fallback is load-bearing rather than defensive — this file ships to consumer repos
+(issue #30). Keep the bounded `DEADLINE` loops exactly as they are: the wait gets
+cheaper, the budget does not change.
+
+---
+
 ## Step 1 — Wait for CI
 
 ```bash
@@ -257,8 +316,10 @@ while [ $(date +%s) -lt $DEADLINE ]; do
   RUNNING=$(gh pr checks "$PR" --json name,state \
     | jq '[.[] | select(.state == "IN_PROGRESS" or .state == "QUEUED" or .state == "PENDING" or .state == "WAITING")] | length')
   [ "$RUNNING" -eq 0 ] && break
-  echo "CI running ($RUNNING checks pending)... polling in 30s"
-  sleep 30
+  echo "CI running ($RUNNING checks pending)... waiting"
+  # One event means one check suite finished, so the loop re-reads rather than
+  # concluding anything from the event itself.
+  wait_for_pr_event com.github.pull_request.check_suite.status.changed.v1 5m
 done
 if [ $(date +%s) -ge $DEADLINE ]; then
   echo "⚠️  CI timeout — checks still running after 15 min, continuing to next step"
@@ -544,6 +605,16 @@ else
     # write the Reviewed-Not-Approved report (verdict, quoted review body, CI state)
     # and EXIT — do not loop, no further automated event is coming.
     exit 0
+  fi
+
+  # REVIEW STILL PENDING on this head, nothing else outstanding — the only thing you
+  # are waiting for is the review itself, so wait on its event instead of looping
+  # through Step 1's CI wait to re-read a state that cannot have changed. This still
+  # obeys the iteration cap: it is a cheaper wait, not an extra one.
+  if [ "$ALL_OK" = "true" ] && [ "$OPEN_COUNT" -eq 0 ] && [ "$VERDICT" = "PENDING" ]; then
+    wait_for_pr_event com.github.pull_request.review.submitted.v1 15m
+    # Re-run this Done Check afterwards. The event proves only that A review posted,
+    # never that it is for $HEAD_SHA or what it concluded.
   fi
 
   # Otherwise there IS work: act on the findings (threads and/or body) — never wait
