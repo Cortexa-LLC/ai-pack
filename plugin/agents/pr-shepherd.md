@@ -159,7 +159,7 @@ You are a spawned subagent: there is no wakeup mechanism for you. If you end you
 - **Never** end your turn because the next input is an expected future event — a CI run
   finishing, an auto-review posting after a push, a check turning green. Wait for it
   **synchronously inside your turn** and then continue the loop: foreground
-  `gh run watch <RUN_ID>` and `gh pr checks "$PR" --watch` block until done, and the
+  `gh run watch <CI_RUN_ID>` and `gh pr checks "$PR" --watch` block until done, and the
   Step 1 sleep loop covers anything they don't. This applies equally to waiting for an
   automated reviewer: after a push, if the verdict on HEAD is still PENDING, poll the
   verdict/thread queries in the same bounded sleep loop until the fresh review lands.
@@ -285,15 +285,19 @@ For each failure, get the run log. `--workflow` expects the workflow filename (e
 `ci.yml`; use `ci` or `ci.yml` as the argument:
 
 ```bash
-RUN_ID=$(gh run list --branch "$BRANCH" --workflow "<workflow-file.yml>" \
+CI_RUN_ID=$(gh run list --branch "$BRANCH" --workflow "<workflow-file.yml>" \
   --json databaseId,conclusion \
   --jq '[.[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "action_required" or .conclusion == "startup_failure" or .conclusion == "error")] | first | .databaseId')
-if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+if [ -z "$CI_RUN_ID" ] || [ "$CI_RUN_ID" = "null" ]; then
   echo "No matching run found — skipping log fetch"
 else
-  gh run view "$RUN_ID" --log-failed 2>&1 | head -150
+  gh run view "$CI_RUN_ID" --log-failed 2>&1 | head -150
 fi
 ```
+
+`CI_RUN_ID` is a GitHub Actions run id, and is deliberately **not** named `RUN_ID`:
+that name holds this shepherd's lock identity for the whole run, and overwriting it
+would strand the tree lock for its full TTL and lock out the next pass.
 
 **Fix matrix:**
 

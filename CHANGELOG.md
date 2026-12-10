@@ -23,6 +23,12 @@ for the manifest version.
   checkout now lives where the edits are: Step 3a in the skill (Route B only) and
   `take_tree` in the agent (Steps 2, 4, and 5 only). An iteration that finds CI green
   and nothing actionable now completes without touching the tree at all.
+- **The CI log-fetch snippet no longer shadows the lock identity.** Both files already
+  used `RUN_ID` for a GitHub Actions run id; the new lock keys on `RUN_ID` as the
+  shepherd's own identity. Since the lock helpers are meant to be defined and called in
+  one `Bash` invocation, the CI variable could overwrite the identity and leave the lock
+  unreleasable for its full TTL. The CI one is now `CI_RUN_ID`, and the harness fails if
+  either file ever assigns `RUN_ID` from a `gh` command again.
 
 ### Added
 

@@ -115,6 +115,9 @@ chk "user work intact" "$(tail -1 f)" "dirt"
 echo "S7 untracked file also counts as dirty"
 reset_repo; echo x > newfile; RUN_ID=runA
 acquire_tree >/dev/null 2>&1; chk "rc" "$?" "1"
+chk "no lock" "$([ -f "$LOCK" ] || echo none)" "none"
+# A stray `git clean` in a future edit would pass the rc check and still eat this file.
+chk "untracked intact" "$([ -f newfile ] && echo yes)" "yes"
 
 echo "S8 release: ours removed / not ours preserved / absent is a no-op"
 reset_repo; printf '42 runA 100\n' > "$LOCK"; RUN_ID=runA; release_lock >/dev/null
@@ -225,6 +228,18 @@ rm -f "$LOCK"; RUN_ID=agA; release_tree; chk "absent rc" "$?" "0"
 echo "A8 cross-variant exclusion: a skill-format lock blocks the agent"
 reset_repo; printf '42 1770000000-91234 %s\n' "$(date +%s)" > "$LOCK"; RUN_ID=agA
 take_tree >/dev/null 2>&1; chk "agent blocked" "$?" "1"
+echo
+
+# ==================================================== SHIPPED-TEXT GUARDS
+# The lock keys on $RUN_ID, so any other assignment to that name in the shipped
+# instructions can strand the lock for a full TTL. Both files once carried a
+# second, unrelated RUN_ID (a GitHub Actions run id) in the CI log-fetch snippet.
+echo "=== Shipped text: the lock identity is never shadowed ==="
+echo "G1 neither file reassigns RUN_ID from a gh command"
+for f in plugin/agents/pr-shepherd.md plugin/skills/shepherd-pr/SKILL.md; do
+  # Anchored so CI_RUN_ID, which legitimately holds a gh run id, does not match.
+  chk "$f" "$(grep -cE '(^|[^A-Za-z0-9_])RUN_ID=\$\(gh ' "$ROOT/$f" | tr -d ' \r')" "0"
+done
 echo
 
 # ------------------------------------------------------------------- result
