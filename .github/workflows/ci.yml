@@ -266,6 +266,21 @@ jobs:
       - name: Run tests/shepherd-conflict/run.sh
         run: bash tests/shepherd-conflict/run.sh
 
+  shepherd-loop:
+    name: Shepherd loop harness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      # Wraps the shipped loop in .claude/workflows/shepherd-pr.js and drives it
+      # against scripted round results, so every one of its six exits executes: no
+      # credentials, no network. Only `merge-ready` had ever run in a live shepherd
+      # (#49), and `node --check` cannot see control-flow bugs.
+      - name: Run tests/shepherd-loop/run.sh
+        run: bash tests/shepherd-loop/run.sh
+
   review-gate:
     name: Review verdict gate
     runs-on: ubuntu-latest
