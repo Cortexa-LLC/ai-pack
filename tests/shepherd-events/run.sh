@@ -114,7 +114,10 @@ echo "E2 timeout (status 8) -> returns 0, says nothing arrived, no sleep"
 read -r secs rc <<< "$(GH_MODE=timeout GH_ARGV_LOG="$WORK/log2" elapsed_of wait_for_pr_event "$EV_REVIEW" 15m)"
 chk "rc" "$rc" "0"
 chk "did not sleep" "$([ "$secs" -lt 1 ] && echo yes)" "yes"
-chk "not reported as failure" "$(grep -ci 'fail\|error' "$WORK/out")" "0"
+# -E, not BRE: `\|` is GNU-only alternation, so on BSD/macOS grep this searched for a
+# LITERAL "fail|error" and the assert-zero passed vacuously. Portable alternation
+# needs -E.
+chk "not reported as failure" "$(grep -ciE 'fail|error' "$WORK/out")" "0"
 chk "says no event" "$(grep -c 'no event' "$WORK/out")" "1"
 
 echo "E3 subscription disabled -> returns 0 AND sleeps (busy-spin guard)"

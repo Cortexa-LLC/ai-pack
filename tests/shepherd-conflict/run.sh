@@ -165,7 +165,11 @@ chk "Route I says no wakeup" \
 
 echo "T5 docs list the new exit and the UNKNOWN rule"
 chk "SHEPHERDING.md has a Mergeability section" "$(grep -c '^## Mergeability' "$DOCS")" "1"
-chk "lists the conflicted outcome" "$([ "$(grep -c '\`conflicted\`' "$DOCS")" -ge 1 ] && echo yes)" "yes"
+# -F, not an escaped backtick: GNU grep reads \` as the start-of-buffer anchor (a GNU
+# extension), so '\`conflicted\`' matches nothing on Linux while matching a literal
+# backtick on BSD/macOS grep. This test passed locally and failed in CI for exactly
+# that reason.
+chk "lists the conflicted outcome" "$([ "$(grep -cF '`conflicted`' "$DOCS")" -ge 1 ] && echo yes)" "yes"
 chk "states UNKNOWN is not clean" "$([ "$(grep -ci 'UNKNOWN. is unknown, not clean' "$DOCS")" -ge 1 ] && echo yes)" "yes"
 echo
 
