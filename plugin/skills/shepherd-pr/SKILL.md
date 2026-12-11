@@ -48,11 +48,12 @@ is what the tree lock keys on (see §Tree Lock), so it must be threaded through 
 PARSE args → PR number + iter (default 0) + wait_iter (default 0) + run (minted if absent)
 MAX_ITER=10 (fix attempts — safety cap, convergence-gated; see A2)  MAX_WAIT_ITER=30 (polling rounds)
 
-FETCH state: unresolved threads, review body, CI terminal?, verdict
+FETCH state: unresolved threads, review body, CI terminal?, verdict, mergeability
   ACTIONABLE = threads > 0 OR body findings on a non-approved verdict
   CI_FAILING excludes the review gate check (it fails BY DESIGN on changes-requested)
 
-IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_UNKNOWN == 0 AND CI all-terminal AND CI_FAILING == 0 AND verdict == APPROVED:
+IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_UNKNOWN == 0 AND CI all-terminal AND CI_FAILING == 0
+   AND CONFLICTED == 0 AND MERGE_UNKNOWN == 0 AND verdict == APPROVED:
   → release tree lock → ✅ SUCCESS REPORT — stop, no wakeup   [checked before iter guards]
 
 IF iter >= MAX_ITER → ESCALATE (too many fix attempts) — stop, no wakeup
@@ -68,6 +69,9 @@ IF ACTIONABLE == 1:
   → ScheduleWakeup(270s, iter=$((ITER+1)), wait_iter=0)
   → stop
 
+IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CONFLICTED == 1:
+  → release tree lock → 🔀 CONFLICT REPORT — stop, no wakeup     [route I; never rebases]
+
 IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_FAILING > 0:
   → release tree lock → ⛔ CI FAILURE REPORT — stop, no wakeup   [before Route C — fail fast]
 
@@ -75,8 +79,10 @@ IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_PENDING > 0:
   → ScheduleWakeup(120s, iter=$ITER, wait_iter=$((WAIT_ITER+1)))
   → stop
 
-IF THREAD_UNKNOWN == 1 OR (ACTIONABLE == 0 AND CI_UNKNOWN == 1):
+IF THREAD_UNKNOWN == 1 OR (ACTIONABLE == 0 AND (CI_UNKNOWN == 1 OR MERGE_UNKNOWN == 1)):
   → ScheduleWakeup(120s, iter=$ITER, wait_iter=$((WAIT_ITER+1)))   # retry until fetches succeed
+                                                     # mergeability is computed async:
+                                                     # UNKNOWN is unknown, never clean
   → stop
 
 IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_UNKNOWN == 0 AND CI_PENDING == 0 AND CI_FAILING == 0 AND verdict == PENDING:
@@ -189,12 +195,13 @@ fi
 REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner)
 BRANCH=$(gh pr view "$PR" --json headRefName -q .headRefName)
 HEAD_SHA=$(gh pr view "$PR" --json headRefOid -q .headRefOid)
+BASE_REF=$(gh pr view "$PR" --json baseRefName -q .baseRefName)   # for the Route I report
 
-echo "PR #$PR  iter=$ITER  wait_iter=$WAIT_ITER  run=$RUN_ID  branch: $BRANCH  HEAD: ${HEAD_SHA:0:7}"
+echo "PR #$PR  iter=$ITER  wait_iter=$WAIT_ITER  run=$RUN_ID  branch: $BRANCH -> $BASE_REF  HEAD: ${HEAD_SHA:0:7}"
 ```
 
 **No checkout happens here, deliberately.** Every value this pass needs — `REPO`,
-`BRANCH`, `HEAD_SHA`, and all of Step 2's state — comes from `gh`, which queries
+`BRANCH`, `BASE_REF`, `HEAD_SHA`, and all of Step 2's state — comes from `gh`, which queries
 GitHub and never reads the working tree. Only Route B edits files, so only Route B
 takes the tree (Step 3a). Checking out unconditionally here is what made a background
 shepherd yank the user's checkout to the PR branch every 90–270 seconds while doing
@@ -250,6 +257,25 @@ REVIEW_GATE_CHECK="${REVIEW_GATE_CHECK:-Claude verdict}"
 CI_PENDING=$(echo "$CI_JSON" | jq '[.[] | select(.state != "SUCCESS" and .state != "FAILURE" and .state != "SKIPPED" and .state != "CANCELLED" and .state != "TIMED_OUT" and .state != "ACTION_REQUIRED" and .state != "STARTUP_FAILURE" and .state != "ERROR" and .state != "NEUTRAL" and .state != "STALE")] | length')
 CI_FAILING=$(echo "$CI_JSON" | jq --arg gate "$REVIEW_GATE_CHECK" '[.[] | select(.name != $gate) | select(.state == "FAILURE" or .state == "TIMED_OUT" or .state == "ACTION_REQUIRED" or .state == "STARTUP_FAILURE" or .state == "ERROR")] | length')
 
+# Mergeability. GitHub computes this asynchronously, so a PR read seconds after a
+# push legitimately answers UNKNOWN — which is NOT "clean". Treat it like the other
+# failed fetches and retry via Route F rather than letting Route A declare success.
+#
+# Route on `mergeable`, NEVER on `mergeStateStatus`. That field reports BLOCKED for an
+# unsatisfied branch-protection rule exactly as readily as DIRTY for a real conflict,
+# so it says BLOCKED on perfectly mergeable PRs all day in this repo (required checks
+# still running, review not yet approving). Observed on PR #53: `mergeStateStatus`
+# said BLOCKED while `mergeable` said MERGEABLE and `git merge-tree` found zero
+# conflicts. Routing on it would report a conflict that does not exist.
+MERGE_UNKNOWN=0
+MERGEABLE=$(gh pr view "$PR" --json mergeable -q .mergeable 2>/dev/null) \
+  || { echo "⚠️  Mergeability fetch failed (network/auth) — treating as unknown"; MERGEABLE=""; }
+case "$MERGEABLE" in
+  CONFLICTING) CONFLICTED=1; MERGE_UNKNOWN=0 ;;
+  MERGEABLE)   CONFLICTED=0; MERGE_UNKNOWN=0 ;;
+  *)           CONFLICTED=0; MERGE_UNKNOWN=1 ;;   # UNKNOWN, empty, or anything new
+esac
+
 # Surface WAITING checks — environment approval gate, human action required
 WAITING=$(echo "$CI_JSON" | jq -r '.[] | select(.state == "WAITING") | .name')
 if [ -n "$WAITING" ]; then
@@ -288,7 +314,7 @@ fi
 ACTIONABLE=0
 if [ "$THREAD_COUNT" -gt 0 ] || [ "$BODY_FINDINGS" -eq 1 ]; then ACTIONABLE=1; fi
 
-echo "Threads: $THREAD_COUNT  |  body findings: $BODY_FINDINGS  |  CI pending: $CI_PENDING  failing: $CI_FAILING  |  Verdict: $VERDICT"
+echo "Threads: $THREAD_COUNT  |  body findings: $BODY_FINDINGS  |  CI pending: $CI_PENDING  failing: $CI_FAILING  |  Verdict: $VERDICT  |  Mergeable: ${MERGEABLE:-?}"
 ```
 
 ---
@@ -299,14 +325,18 @@ Evaluate in this order:
 
 **A. Done:**
 ```
-IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_UNKNOWN == 0 AND CI_PENDING == 0 AND CI_FAILING == 0 AND VERDICT == "APPROVED"
+IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_UNKNOWN == 0 AND CI_PENDING == 0 AND CI_FAILING == 0
+   AND CONFLICTED == 0 AND MERGE_UNKNOWN == 0 AND VERDICT == "APPROVED"
   → settle check: sleep 30, re-run the thread query from Step 2 once
     (an APPROVING review can post SUGGESTION threads seconds AFTER its verdict)
   → IF threads still 0: print SUCCESS REPORT, stop (no ScheduleWakeup)
   → ELSE: treat as Route B this same pass (late threads are usually
     SUGGESTION-level — see the treadmill guard in Step 5)
 ```
-Note: `CI_UNKNOWN==1` or `THREAD_UNKNOWN==1` skips Route A and falls through to Route F to retry — unknown state is not the same as clean state.
+Note: `CI_UNKNOWN==1`, `THREAD_UNKNOWN==1`, or `MERGE_UNKNOWN==1` skips Route A and falls through to Route F to retry — unknown state is not the same as clean state.
+`CONFLICTED==1` also skips Route A: an approved PR with green checks that cannot merge
+is **not** merge-ready, and saying "merge-ready" about it is the worst available
+answer. It falls to Route I.
 
 **A2. Escalation guards (after Route A so final-iteration approvals succeed):**
 ```bash
@@ -354,6 +384,31 @@ sets `THREAD_COUNT > 0`; a body-posting reviewer sets `BODY_FINDINGS == 1` with
 `THREAD_COUNT == 0`. Routing on `THREAD_COUNT` alone is what made the second kind
 invisible — see Step 2.
 
+**I. Conflicted with the base branch — report and stop:**
+```
+IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CONFLICTED == 1
+  → release the tree lock, print CONFLICT REPORT, stop (no ScheduleWakeup)
+```
+Ordered **after Route B** on purpose: a conflict does not excuse ignoring reviewer
+findings that are already on the table, and the push that fixes those findings is also
+the owner's natural moment to rebase. Ordered **before Routes C, D, E, F, and G** because
+nothing the shepherd waits for can clear a conflict — without this route a conflicted
+PR falls through to the polling routes, sits for `MAX_WAIT_ITER` × 90–120s ≈ 45–60
+minutes, and then escalates as **"CI or reviewer appears stuck"** when neither was
+stuck. That is a confident misdiagnosis of a condition that needs a rebase.
+
+Ordered **before Route D** as well: a conflicted branch's CI result describes a merge
+that can no longer happen, so "fix CI" is the wrong instruction while the conflict
+stands. Name the CI state in the conflict report rather than routing to D for it.
+
+**The shepherd never resolves the conflict itself.** Rebasing or merging the base
+branch rewrites or moves a branch the owner may be working on, and §Constraints
+already forbids force-pushing — a rebase without a force-push cannot land anyway.
+Report the conflict, name the base branch, and hand it over. List the likely files by
+diffing against the merge base read-only:
+`git fetch -q origin "$BASE_REF" && git diff --name-only "origin/$BASE_REF...$BRANCH"`
+(three dots, so it lists only this branch's files; it needs no checkout and no lock).
+
 **D. CI failed — escalate** (before C — fail fast even while other checks still run):
 ```
 IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_FAILING > 0
@@ -372,16 +427,21 @@ IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_PENDING > 0
   → ScheduleWakeup(120s, iter=$ITER, wait_iter=$((WAIT_ITER+1)))
 ```
 
-**F. Fetch failed — retry:**
+**F. Fetch failed or mergeability not yet computed — retry:**
 ```
-IF THREAD_UNKNOWN == 1 OR (ACTIONABLE == 0 AND CI_UNKNOWN == 1)
+IF THREAD_UNKNOWN == 1 OR (ACTIONABLE == 0 AND (CI_UNKNOWN == 1 OR MERGE_UNKNOWN == 1))
   → ScheduleWakeup(120s, iter=$ITER, wait_iter=$((WAIT_ITER+1)))
 ```
+`MERGE_UNKNOWN` belongs here rather than in a route of its own: GitHub computes
+mergeability asynchronously, so `UNKNOWN` for a few seconds after a push is normal and
+the existing retry is exactly the right response. Treating `UNKNOWN` as clean is what
+would let Route A call an unmergeable PR merge-ready.
 Note: covers dead-ends where thread or CI fetch failed — both set PENDING=0/FAILING=0 for their domain, which would otherwise allow silent exits or false Route A success.
 
 **E. CI passed, waiting for the reviewer to run:**
 ```
-IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_UNKNOWN == 0 AND CI_PENDING == 0 AND CI_FAILING == 0 AND VERDICT == "PENDING"
+IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_UNKNOWN == 0 AND CI_PENDING == 0 AND CI_FAILING == 0
+   AND CONFLICTED == 0 AND MERGE_UNKNOWN == 0 AND VERDICT == "PENDING"
   → ScheduleWakeup(90s, iter=$ITER, wait_iter=$((WAIT_ITER+1)))
 ```
 Note: `CI_UNKNOWN==0` guard is explicit — Route F fires first when CI fetch failed, so Route E only runs on confirmed-clean CI.
@@ -805,6 +865,31 @@ $(echo "$CI_JSON" | jq -r '.[] | select(.state == "FAILURE" or .state == "TIMED_
 Next step: investigate CI failures, fix, commit, and re-run /ai-pack:shepherd-pr $PR
 ```
 
+### Conflicted (Route I)
+
+```
+🔀 PR #$PR — cannot merge: conflicts with $BASE_REF
+
+Mergeable: CONFLICTING  (GitHub's `mergeable` field, read on ${HEAD_SHA:0:7})
+CI:        <green | N failing | N pending>   # state at the time of the report
+Verdict:   $VERDICT
+
+Files this branch changed, the likely conflict set:
+$(git fetch -q origin "$BASE_REF" && git diff --name-only "origin/$BASE_REF...$BRANCH" | sed 's/^/  • /' | head -20)
+
+Next step — yours, not this skill's: rebase onto $BASE_REF (or merge it in, if this
+repo allowed merge commits), resolve, push, then re-run /ai-pack:shepherd-pr $PR.
+
+This skill does not rebase: it would rewrite a branch you may be working on, and
+landing it needs the force-push the constraints forbid.
+```
+
+Do not schedule a wakeup. Nothing the shepherd waits for can clear a conflict, and
+waiting is what turned this state into a false "CI or reviewer appears stuck" report
+after ~45 minutes (issue #51). The `git fetch`/`git diff` pair above is read-only and
+needs no checkout and no tree lock — but if even that fails, print the report without
+the file list rather than skipping the report.
+
 ---
 
 ## Escalation Table
@@ -817,6 +902,8 @@ Stop and report (no ScheduleWakeup) if:
 | `wait_iter >= MAX_WAIT_ITER` | CI/reviewer stuck — escalate; Routes C, E, F all increment this counter, so slow reviewer or perpetually-pending CI exhausts it without any fix iteration occurring. Route E now waits only on `PENDING`, so a concluded-but-unapproved review no longer burns the budget |
 | Same thread IDs unresolved 2 passes in a row | Report: "Thread stuck — may need human decision" |
 | Same findings re-raised unchanged 2 passes in a row (compare the bot's last two reviews via `gh api "repos/$REPO/pulls/$PR/reviews"` — see A2 convergence rule) | Non-converging — Stuck (Non-Converging) report above, with analysis of the repeated findings; a stall, not a failure |
+| `CONFLICTED == 1` (`mergeable == "CONFLICTING"`) | Route I fires before C, D, E, F and G — conflict report, no wakeup, no rebase. Never route on `mergeStateStatus`: it says `BLOCKED` for ordinary unsatisfied branch protection as readily as `DIRTY` for a real conflict |
+| `MERGE_UNKNOWN == 1` (`mergeable == "UNKNOWN"`) | Route F retry — mergeability is computed asynchronously, so this is normal right after a push. Never treat it as mergeable |
 | `CI_FAILING > 0` (excludes `$REVIEW_GATE_CHECK`) | Route D fires immediately — CI failure report, no wakeup |
 | Verdict `COMMENTED` / `CHANGES_REQUESTED` with nothing actionable left | Route G — Reviewed, Not Approved report above; terminal, no wakeup (never poll a concluded review) |
 | `Claude PR Review` check stuck IN_PROGRESS > 10 min | Ask user to check workflow logs |
@@ -837,3 +924,7 @@ Stop and report (no ScheduleWakeup) if:
 - Do not add features — only fix what CI or the reviewer flagged.
 - Once Route B has taken the tree, stay on the PR branch. Never switch to main.
 - Hold the tree lock only while fixing. Release it on every terminal route.
+- **Never resolve a merge conflict yourself** — no `git rebase`, no `git merge` of the
+  base branch, no `git pull`. Rebasing rewrites a branch the owner may be working on,
+  and landing it would need the force-push this file forbids. Route I reports the
+  conflict and stops.

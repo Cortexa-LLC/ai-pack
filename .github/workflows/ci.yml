@@ -255,3 +255,13 @@ jobs:
       # needs no GitHub credentials and makes no network calls.
       - name: Run tests/shepherd-events/run.sh
         run: bash tests/shepherd-events/run.sh
+
+  shepherd-conflict:
+    name: Shepherd mergeability harness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Drives the shipped mergeability logic against a stubbed `gh`: no credentials,
+      # no network. Guards issue #51 from regressing.
+      - name: Run tests/shepherd-conflict/run.sh
+        run: bash tests/shepherd-conflict/run.sh

@@ -70,9 +70,11 @@ paths and no hardcoded `owner/name`: a copied-and-unedited script with a baked-i
 sends every review fetch to the original repository, and an absolute path tells each
 round agent it is somewhere it is not.
 
-Exits, as returned in `outcome`: `merge-ready` (clean verdict) · `blocked-on-owner` ·
-`stuck` (no progress for two rounds, past `MIN_ROUNDS`) · `cap-reached` (hard
-backstop) · `error` (two consecutive round agents failed). `MIN_ROUNDS` floors only
+Exits, as returned in `outcome`: `merge-ready` (clean verdict) · `conflicted`
+(cannot merge into its base branch) · `blocked-on-owner` · `stuck` (no progress for
+two rounds, past `MIN_ROUNDS`) · `cap-reached` (hard backstop) · `error` (two
+consecutive round agents failed). `conflicted` is evaluated **before** `merge-ready`:
+an approved, green PR that cannot merge is not merge-ready. `MIN_ROUNDS` floors only
 the `stuck` exit — a clean verdict or an owner blocker still returns at round 1.
 
 **Trade-off:** it is repo-local. See below.
@@ -161,6 +163,42 @@ repo rather than anything shepherd-specific. A fresh worktree also starts withou
 anything gitignored — virtualenvs, local overlays, `CLAUDE.local.md` — so a shepherd
 whose verification command lives in a `.venv` needs an explicit bootstrap step or must
 lean on CI instead.
+
+---
+
+## Mergeability
+
+All three variants check whether the PR can still merge, and none of them resolves a
+conflict:
+
+| Variant | Where | On a conflict |
+|---|---|---|
+| Skill | Step 2 state fetch; **Route I**, ordered after B and before C, D, E, F, G | Conflict report, no wakeup |
+| Agent | `can_merge` at the top of the loop and again in the done check | Stops, conflict on the **Blockers** line |
+| Workflow | step 0 of each round, `conflicted` in the round schema | `conflicted` exit, before `merge-ready` |
+
+**Route on `mergeable`, never on `mergeStateStatus`.** `mergeStateStatus` reports
+`BLOCKED` for an ordinary unsatisfied branch-protection rule exactly as readily as
+`DIRTY` for a real conflict, so it is `BLOCKED` on healthy PRs in this repo constantly
+— required checks still running, review not yet approving. Observed on PR #53:
+`mergeStateStatus` said `BLOCKED` while `mergeable` said `MERGEABLE` and
+`git merge-tree` found zero conflicts.
+
+**`UNKNOWN` is unknown, not clean.** GitHub computes mergeability asynchronously, so a
+PR read seconds after a push answers `UNKNOWN` legitimately. Each variant retries
+rather than concluding: the skill routes it to its existing Route F retry, the agent
+re-reads after the next wait, the workflow re-reads once and otherwise carries on.
+Treating it as mergeable is what would let a success report describe an unmergeable PR.
+
+**Why this is a correctness fix rather than a nicety.** Before it, a conflicted PR
+looked healthy to the state machine — CI green, reviewer approving, no threads — so it
+fell through to the polling routes, burned the full wait budget (~45–60 minutes), and
+escalated as *"CI or reviewer appears stuck"*. Neither was stuck. That is a wrong
+answer delivered confidently, which is worth more than any latency win (issue #51).
+
+**No variant rebases, merges the base branch, or pulls.** Rebasing rewrites a branch
+the owner may be working on, and landing it would need the force-push every variant
+forbids. The conflict is reported for the owner to resolve.
 
 ---
 

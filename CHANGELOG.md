@@ -9,6 +9,46 @@ truth for the current version. The `VERSION` file is a one-line mirror of it, an
 CI (`release-consistency`) fails if they disagree or if this file lacks an entry
 for the manifest version.
 
+## [3.7.0] — 2026-12-10
+
+### Fixed
+
+- **A conflicted PR was misreported as "CI or reviewer appears stuck."** No variant
+  checked whether the PR could still merge, so a PR that developed a conflict with its
+  base branch looked healthy to the state machine — CI green, reviewer approving, no
+  open threads. It fell through to the polling routes, burned the full wait budget
+  (~45–60 minutes of wakeups), and then escalated with a confident diagnosis of
+  something that was never wrong. A rebase was needed, and nothing said so. (#51)
+
+### Added
+
+- **Skill: Route I**, ordered after Route B and before C, D, E, F and G. A conflict
+  does not excuse ignoring reviewer findings already on the table, but nothing the
+  shepherd waits for can clear one. It reports the conflict with the base branch name
+  and the likely conflict set, and schedules **no** wakeup.
+- **Agent: a `can_merge` helper**, called at the top of the loop and again in the done
+  check, with the conflict reported on the completion report's **Blockers** line.
+- **Workflow: a `conflicted` outcome**, evaluated *before* `merge-ready`, plus
+  `conflicted` in the round schema.
+- `tests/shepherd-conflict/run.sh` — 32 assertions, run in CI. It extracts the skill's
+  Step 2 `case` and the agent's `can_merge` by content and drives them against a
+  stubbed `gh` for every answer GitHub can give, including the two that used to read as
+  fine: `UNKNOWN` and a failed fetch.
+
+### Changed
+
+- **`UNKNOWN` mergeability is treated as unknown, never as clean.** GitHub computes
+  mergeability asynchronously, so a PR read seconds after a push legitimately answers
+  `UNKNOWN`. The skill routes it to its existing Route F retry; the agent re-reads
+  after the next wait; the workflow re-reads once. Treating it as mergeable is what
+  would let a success report describe an unmergeable PR.
+- **Nothing routes on `mergeStateStatus`, and a test enforces that.** It reports
+  `BLOCKED` for an ordinary unsatisfied branch-protection rule as readily as `DIRTY`
+  for a real conflict. Observed on PR #53: `mergeStateStatus` said `BLOCKED` while
+  `mergeable` said `MERGEABLE` and `git merge-tree` found zero conflicts.
+- No variant rebases, merges the base branch, or pulls: that rewrites a branch the
+  owner may be working on, and landing it would need the force-push all three forbid.
+
 ## [3.6.0] — 2026-12-10
 
 ### Changed
