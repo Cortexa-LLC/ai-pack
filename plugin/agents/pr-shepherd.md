@@ -45,6 +45,7 @@ OWNER="${REPO%/*}"
 REPO_NAME="${REPO#*/}"
 BRANCH=$(gh pr view "$PR" --json headRefName -q .headRefName)
 PR_URL=$(gh pr view "$PR" --json url -q .url)   # the --resource for `gh event listen`
+BASE_REF=$(gh pr view "$PR" --json baseRefName -q .baseRefName)
 # Name of the CI check that mirrors the auto-reviewer's verdict. It FAILS BY DESIGN
 # when the reviewer requests changes — that is the gate working, not broken CI — so
 # every CI-health query below excludes it by name and lets VERDICT carry its meaning.
@@ -173,8 +174,9 @@ You are a spawned subagent: there is no wakeup mechanism for you. If you end you
   by", "awaiting notification", and "monitoring in the background" are all just
   termination with the job unfinished.
 - Ending your turn is permitted **only** at a true exit condition: merge-ready, the
-  iteration budget genuinely exhausted (see §Iteration Budget), or blocked on an action
-  only the owner can take — each reported precisely. "State saved, waiting" is none of
+  iteration budget genuinely exhausted (see §Iteration Budget), mergeability that
+  GitHub never resolved (see §Mergeability), or blocked on an action only the owner can
+  take — each reported precisely. "State saved, waiting" is none of
   these; it is not a terminal state.
 
 ## Iteration Budget
@@ -239,6 +241,7 @@ kg__add_observation({entity_id: "<id>", content:
 5. Commit + push     — one commit covering all thread fixes this iteration
 6. Reply + resolve   — post reply (with $NEW_SHA) then resolve each thread [no tree]
 7. Done check        — all SUCCESS + 0 open threads + no body findings + verdict == APPROVED
+                       + the PR can still merge (see §Mergeability)                [no tree]
                        (two things that are NOT failures: the review gate check fails
                        BY DESIGN on changes-requested, and COMMENTED/CHANGES_REQUESTED
                        are terminal verdicts — fix their findings, never poll them)
@@ -249,6 +252,56 @@ kg__add_observation({entity_id: "<id>", content:
 Steps marked `[no tree]` must not check out anything. On an iteration where CI is green
 and the reviewer has posted nothing actionable, the shepherd completes a whole lap
 without touching the working tree at all.
+
+---
+
+## Mergeability
+
+A PR that has developed a conflict with its base branch has, as far as CI and the
+reviewer are concerned, nothing wrong with it: checks can be green and the review can
+be an approval. Without an explicit check the loop therefore waits out its whole
+budget and then reports that CI or the reviewer is stuck, which is a confident
+misdiagnosis of a condition that needs a rebase (issue #51).
+
+Check it at the top of the loop and again in the done check:
+
+```bash
+can_merge() {   # echoes CONFLICTING | MERGEABLE | UNKNOWN; never fails
+  M=$(gh pr view "$PR" --json mergeable -q .mergeable 2>/dev/null) || M=""
+  case "$M" in
+    CONFLICTING|MERGEABLE) echo "$M" ;;
+    *) echo "UNKNOWN" ;;
+  esac
+}
+```
+
+- **`CONFLICTING`** — stop the loop and report blocked. Name the base branch, and list
+  this branch's files as the likely conflict set with
+  `git fetch -q origin "$BASE_REF" && git diff --name-only "origin/$BASE_REF...$BRANCH"`
+  (read-only, no checkout, no tree lock). Then `release_tree` and write the completion
+  report with the conflict on the **Blockers** line.
+- **`UNKNOWN`** — GitHub computes mergeability asynchronously, so this is normal for a
+  few seconds after a push. Re-read it after the next wait; never treat it as
+  mergeable, and never let the done check pass on it.
+- **`MERGEABLE`** — carry on.
+
+**Three consecutive UNKNOWN mergeability reads is a blocker, not a wait.** `UNKNOWN`
+resolves in seconds normally, so a third consecutive read means GitHub is not going to
+answer on this pass. Stop and report the unresolved mergeability as the blocker. Do not
+keep looping on it, and do not report it as CI or the reviewer being stuck — neither
+was asked anything. Carry the count yourself: each `Bash` call is a fresh shell, so no
+variable survives to do it for you, and the loop is one continuous turn in which you
+already hold every prior iteration's reading.
+
+**Never resolve the conflict yourself.** No `git rebase`, no `git merge` of the base
+branch, no `git pull`. Rebasing rewrites a branch the owner may be working on, and
+landing it would need a force-push, which §Constraints forbids.
+
+**Route on `mergeable`, never on `mergeStateStatus`.** That field reports `BLOCKED` for
+an unsatisfied branch-protection rule exactly as readily as `DIRTY` for a real
+conflict. Observed on this repo's PR #53: `mergeStateStatus` said `BLOCKED` while
+`mergeable` said `MERGEABLE` and `git merge-tree` found zero conflicts — routing on it
+would have reported a conflict that did not exist.
 
 ---
 
@@ -311,6 +364,15 @@ cheaper, the budget does not change.
 ## Step 1 — Wait for CI
 
 ```bash
+# Nothing you wait for can clear a merge conflict, so check that first rather than
+# spending the whole budget and then misreporting it (see section Mergeability).
+if [ "$(can_merge)" = "CONFLICTING" ]; then
+  echo "🔀 PR #$PR conflicts with $BASE_REF — stopping; a rebase is the owner's call"
+  release_tree
+  # write the completion report with the conflict on the Blockers line, then STOP
+  exit 0
+fi
+
 DEADLINE=$(($(date +%s) + 900))
 while [ $(date +%s) -lt $DEADLINE ]; do
   RUNNING=$(gh pr checks "$PR" --json name,state \
@@ -565,7 +627,31 @@ if [ "$VERDICT" != "APPROVED" ] && [ "$VERDICT" != "PENDING" ] && [ "${#REVIEW_B
   BODY_FINDINGS=1
 fi
 
-if [ "$ALL_OK" = "true" ] && [ "$OPEN_COUNT" -eq 0 ] && [ "$BODY_FINDINGS" -eq 0 ] && [ "$VERDICT" = "APPROVED" ]; then
+# A PR that cannot merge is not done, however green and however approved. Re-read it
+# here rather than reusing the loop-top value: a base-branch push can land mid-loop.
+MERGE_STATE=$(can_merge)
+# This EXITS on a conflict; it does not merely announce one. A comment saying "STOP"
+# where the code falls through is worse than no comment: a conflict that lands
+# mid-loop would reach the terminal-verdict guard below, which does not test
+# MERGE_STATE, and the agent would exit reporting "the reviewer concluded but did not
+# approve" — the conflict swallowed behind the wrong reason, which is the same class
+# of confident misdiagnosis #51 exists to remove.
+if [ "$MERGE_STATE" = "CONFLICTING" ]; then
+  echo "🔀 PR #$PR conflicts with $BASE_REF — a mid-loop conflict; a rebase is the owner's call"
+  release_tree
+  # Write the full conflict report (§Completion Report, Blockers line) and STOP.
+  exit 0
+fi
+if [ "$MERGE_STATE" = "UNKNOWN" ]; then
+  # Computed asynchronously; this is normal seconds after a push. Fall through: the
+  # done-check condition below requires MERGEABLE, so an UNKNOWN cannot be declared
+  # done, and the next iteration re-reads it. Bounded, though -- see the rule below:
+  # re-reading it forever is how an unresolved field becomes a wrong diagnosis.
+  echo "🔀 mergeability UNKNOWN against $BASE_REF — not declaring done; re-checking next iteration"
+fi
+
+if [ "$ALL_OK" = "true" ] && [ "$OPEN_COUNT" -eq 0 ] && [ "$BODY_FINDINGS" -eq 0 ] \
+   && [ "$MERGE_STATE" = "MERGEABLE" ] && [ "$VERDICT" = "APPROVED" ]; then
   # Settle check: an APPROVING review can post SUGGESTION threads that land seconds
   # AFTER its verdict. Wait, re-query threads once, and only then declare done.
   sleep 30
@@ -598,7 +684,11 @@ else
   # not recognised here — is terminal-with-nothing-to-do and belongs on this exit
   # rather than falling through to the loop.
   # (Route G in plugin/skills/shepherd-pr/SKILL.md is the same exit condition.)
+  # $MERGE_STATE is CONFLICTING-free by here: the check above exits on a conflict
+  # before this guard can attribute it to the reviewer. Keep it that way — this guard
+  # reports a REVIEW outcome, so it must never be reachable with a conflict pending.
   if [ "$ALL_OK" = "true" ] && [ "$OPEN_COUNT" -eq 0 ] && [ "$BODY_FINDINGS" -eq 0 ] \
+     && [ "$MERGE_STATE" = "MERGEABLE" ] \
      && [ "$VERDICT" != "APPROVED" ] && [ "$VERDICT" != "PENDING" ]; then
     echo "🔎 PR #${PR} — the reviewer concluded but did not approve (${VERDICT} on ${HEAD_SHA:0:7})"
     echo "Nothing actionable remains; this verdict will not change without a new push."
@@ -684,6 +774,8 @@ If the engineer delegation fails, leave the thread open — it will be retried n
 - Do not modify test expectations unless the reviewer explicitly requested it.
 - Do not add features — only fix what CI or the reviewer flagged.
 - Stay on the PR branch throughout. Never switch to main.
+- **Never resolve a merge conflict yourself** — no `git rebase`, no `git merge` of the
+  base branch, no `git pull`. Report it and stop (see section Mergeability).
 
 ---
 
@@ -707,8 +799,10 @@ to the conversation and write it to the KG:
 - CI: all green / <failing check name(s)>
 - Open threads: 0 / <count still open>
 - Verdict: APPROVED on <sha> / <current verdict>
+- Mergeable: MERGEABLE / CONFLICTING with <base> / UNKNOWN
 
-**Blockers (if any):** <e.g. unresolved BLOCKING thread, recurring CI failure>
+**Blockers (if any):** <e.g. conflicts with <base> — needs a rebase by the owner;
+unresolved BLOCKING thread; recurring CI failure>
 ```
 
 Write this to KG as a permanent record:

@@ -9,6 +9,91 @@ truth for the current version. The `VERSION` file is a one-line mirror of it, an
 CI (`release-consistency`) fails if they disagree or if this file lacks an entry
 for the manifest version.
 
+## [3.7.0] — 2026-12-10
+
+### Fixed
+
+- **A flaky timing assertion in the event-wait harness.** `date +%s` truncates, so a
+  non-sleeping path that straddled a second boundary read as 1s elapsed and failed
+  "did not sleep" against `POLL_SECS=1` — reproduced once in eight local runs. The
+  poll is now 3s with a threshold of 2, which leaves no ambiguous value.
+- **The review gate's findings backstop read a quoted citation as a live one.** An
+  approving review that declares a severity section `_None._` and then recaps a fixed
+  issue has to quote that issue's `file:line`, and no formatting rule can tell a
+  quoted citation from a raised one — it is the same citation. Observed on PR #55's
+  own run 48697508829, which red-gated the PR at 14 of 15 checks green. A severity
+  section now opens with `_None._` when it has no findings, in both the CI prompt and
+  `plugin/agents/reviewer.md`, and the gate stops reading a section that declares
+  itself empty.
+- **An unresolved `mergeable` made every variant reach for the wrong explanation.**
+  `UNKNOWN` was retried without bound, and what each variant said on giving up named
+  something it had never observed: the skill blamed CI or the reviewer at
+  `MAX_WAIT_ITER`, the workflow's convergence checker counted an empty finding set as
+  stalled and returned `stuck` with `repeatedFindings: []`, and the agent re-read the
+  field indefinitely. The retry is now bounded in all three, and each reports the
+  unresolved mergeability itself. Same defect shape as the conflict route below —
+  correct machinery, confident wrong report.
+- **A mid-loop conflict was swallowed behind the wrong reason in the agent.** The done
+  check announced a conflict in a comment that said "STOP" over code that fell
+  through, so a conflict arriving between the loop-top check and the done check
+  reached the terminal-verdict guard — which did not test mergeability — and the agent
+  exited reporting "the reviewer concluded but did not approve". It now exits on
+  `CONFLICTING`, and that guard tests mergeability too.
+- **A conflict on the final wait pass no longer escalates as "stuck" in the skill.**
+  `MAX_WAIT_ITER` was evaluated before Route I, so a conflict developing on that pass
+  reported the very misdiagnosis Route I exists to remove. The wait escalation now
+  yields to a conflict.
+- **A conflicted PR was misreported as "CI or reviewer appears stuck."** No variant
+  checked whether the PR could still merge, so a PR that developed a conflict with its
+  base branch looked healthy to the state machine — CI green, reviewer approving, no
+  open threads. It fell through to the polling routes, burned the full wait budget
+  (~45–60 minutes of wakeups), and then escalated with a confident diagnosis of
+  something that was never wrong. A rebase was needed, and nothing said so. (#51)
+
+### Added
+
+- **Skill: Route I**, ordered after Route B and before C, D, E, F and G. A conflict
+  does not excuse ignoring reviewer findings already on the table, but nothing the
+  shepherd waits for can clear one. It reports the conflict with the base branch name
+  and the likely conflict set, and schedules **no** wakeup.
+- **Agent: a `can_merge` helper**, called at the top of the loop and again in the done
+  check, with the conflict reported on the completion report's **Blockers** line.
+- **Workflow: a `conflicted` outcome**, evaluated *before* `merge-ready`, plus
+  `conflicted` in the round schema.
+- `tests/shepherd-conflict/run.sh` — 35 assertions, run in CI. It extracts the skill's
+  Step 2 `case` and the agent's `can_merge` by content and drives them against a
+  stubbed `gh` for every answer GitHub can give, including the two that used to read as
+  fine: `UNKNOWN` and a failed fetch.
+
+- **The review gate now fails on Critical or Major findings, whatever verdict the
+  model emitted.** The review prompt mapped a Major finding to the `comment` verdict
+  and the gate only failed on `CHANGES_REQUESTED`, so a review could list a Major
+  issue while every check stayed green and nothing stopped a merge — observed on
+  PR #55. That also contradicted `plugin/agents/reviewer.md`, whose "Verdict rules"
+  have always said a Major finding blocks. The prompt now matches it, and the gate
+  enforces it from the posted review body as a backstop, since the verdict line is
+  model output. It counts only structured finding headers, so an approving review
+  that writes "None." and then explains why is not red-gated.
+- `tests/review-gate/run.sh` — 20 assertions, run in CI. It extracts the shipped gate
+  script out of the workflow YAML with awk and runs it against a stubbed `gh`, so the
+  thing under test is what CI runs: findings block on any verdict, clean reviews do
+  not, and the pre-existing fail-closed paths (`CHANGES_REQUESTED`, no review posted,
+  API unreachable, fork or draft) are unchanged.
+
+### Changed
+
+- **`UNKNOWN` mergeability is treated as unknown, never as clean.** GitHub computes
+  mergeability asynchronously, so a PR read seconds after a push legitimately answers
+  `UNKNOWN`. The skill routes it to its existing Route F retry; the agent re-reads
+  after the next wait; the workflow re-reads once. Treating it as mergeable is what
+  would let a success report describe an unmergeable PR.
+- **Nothing routes on `mergeStateStatus`, and a test enforces that.** It reports
+  `BLOCKED` for an ordinary unsatisfied branch-protection rule as readily as `DIRTY`
+  for a real conflict. Observed on PR #53: `mergeStateStatus` said `BLOCKED` while
+  `mergeable` said `MERGEABLE` and `git merge-tree` found zero conflicts.
+- No variant rebases, merges the base branch, or pulls: that rewrites a branch the
+  owner may be working on, and landing it would need the force-push all three forbid.
+
 ## [3.6.0] — 2026-12-10
 
 ### Changed

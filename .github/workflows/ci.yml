@@ -255,3 +255,24 @@ jobs:
       # needs no GitHub credentials and makes no network calls.
       - name: Run tests/shepherd-events/run.sh
         run: bash tests/shepherd-events/run.sh
+
+  shepherd-conflict:
+    name: Shepherd mergeability harness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Drives the shipped mergeability logic against a stubbed `gh`: no credentials,
+      # no network. Guards issue #51 from regressing.
+      - name: Run tests/shepherd-conflict/run.sh
+        run: bash tests/shepherd-conflict/run.sh
+
+  review-gate:
+    name: Review verdict gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Extracts the "Claude verdict" gate script out of claude-pr-review.yml and runs
+      # it against a stubbed `gh`. The gate is the only required check that can stop a
+      # merge on review findings, and it was fail-open on Major findings (#55).
+      - name: Run tests/review-gate/run.sh
+        run: bash tests/review-gate/run.sh

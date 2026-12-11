@@ -91,9 +91,14 @@ export PATH
 . "$WORK/wait_lib.sh"
 
 PR_URL="https://github.com/o/r/pull/42"
-POLL_SECS=1          # the shipped helper reads this; keeps the suite fast
+POLL_SECS=3          # the shipped helper reads this; see elapsed_of on why not 1
 export POLL_SECS
 
+# `date +%s` truncates to whole seconds, so a call that straddles a second boundary
+# reads as 1s elapsed having slept not at all. With POLL_SECS=1 that was
+# indistinguishable from the fallback sleep, and "did not sleep" failed roughly once
+# in eight runs. POLL_SECS=3 with a threshold of 2 leaves no ambiguous value: a
+# no-sleep path reads 0 or 1, a sleeping path reads 2 or 3.
 elapsed_of() {        # elapsed_of <cmd...> -> echoes whole seconds
   t0=$(date +%s); "$@" > "$WORK/out" 2>&1; rc=$?
   t1=$(date +%s); echo "$((t1 - t0)) $rc"
@@ -107,26 +112,29 @@ echo "=== wait_for_pr_event: every path returns 0 and decides nothing ==="
 echo "E1 an event arrives -> returns 0 immediately, no fallback sleep"
 read -r secs rc <<< "$(GH_MODE=event GH_ARGV_LOG="$WORK/log1" elapsed_of wait_for_pr_event "$EV_CHECK" 5m)"
 chk "rc" "$rc" "0"
-chk "did not sleep" "$([ "$secs" -lt 1 ] && echo yes)" "yes"
+chk "did not sleep" "$([ "$secs" -lt 2 ] && echo yes)" "yes"
 chk "reports the event" "$(grep -c 'event:' "$WORK/out")" "1"
 
 echo "E2 timeout (status 8) -> returns 0, says nothing arrived, no sleep"
 read -r secs rc <<< "$(GH_MODE=timeout GH_ARGV_LOG="$WORK/log2" elapsed_of wait_for_pr_event "$EV_REVIEW" 15m)"
 chk "rc" "$rc" "0"
-chk "did not sleep" "$([ "$secs" -lt 1 ] && echo yes)" "yes"
-chk "not reported as failure" "$(grep -ci 'fail\|error' "$WORK/out")" "0"
+chk "did not sleep" "$([ "$secs" -lt 2 ] && echo yes)" "yes"
+# -E, not BRE: `\|` is GNU-only alternation, so on BSD/macOS grep this searched for a
+# LITERAL "fail|error" and the assert-zero passed vacuously. Portable alternation
+# needs -E.
+chk "not reported as failure" "$(grep -ciE 'fail|error' "$WORK/out")" "0"
 chk "says no event" "$(grep -c 'no event' "$WORK/out")" "1"
 
 echo "E3 subscription disabled -> returns 0 AND sleeps (busy-spin guard)"
 read -r secs rc <<< "$(GH_MODE=disabled GH_ARGV_LOG="$WORK/log3" elapsed_of wait_for_pr_event "$EV_CHECK" 5m)"
 chk "rc" "$rc" "0"
-chk "slept instead of spinning" "$([ "$secs" -ge 1 ] && echo yes)" "yes"
+chk "slept instead of spinning" "$([ "$secs" -ge 2 ] && echo yes)" "yes"
 chk "says it fell back" "$(grep -ci 'falling back' "$WORK/out")" "1"
 
 echo "E4 gh too old to know the command -> returns 0, plain poll, never calls listen"
 read -r secs rc <<< "$(GH_MODE=unsupported GH_ARGV_LOG="$WORK/log4" elapsed_of wait_for_pr_event "$EV_CHECK" 5m)"
 chk "rc" "$rc" "0"
-chk "slept" "$([ "$secs" -ge 1 ] && echo yes)" "yes"
+chk "slept" "$([ "$secs" -ge 2 ] && echo yes)" "yes"
 # The availability probe is expected; what must NOT happen is an actual wait.
 chk "probed availability" "$(grep -c -- 'event listen --help' "$WORK/log4")" "1"
 chk "no wait attempted" "$(grep -c -- 'event listen --resource' "$WORK/log4")" "0"

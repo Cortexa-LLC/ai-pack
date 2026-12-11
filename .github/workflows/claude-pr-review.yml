@@ -329,16 +329,28 @@ jobs:
                - Then a blank line, then the complete review body in markdown
                  (findings grouped by severity, each with file:line and a
                  concrete fix).
-             Choose the verdict from your findings:
+             Choose the verdict from your findings. This mapping is the one
+             in plugin/agents/reviewer.md under "Verdict rules" — the two must
+             not diverge:
                - any Critical finding                   -> request-changes
-               - any Major finding (no Critical)        -> comment
-               - zero Critical AND zero Major findings  -> approve
-             Approve ONLY on that last condition — a request-changes verdict
-             blocks merge via a required status check, so the verdict must
-             mean exactly what it says. Output nothing after the review body.
+               - any Major finding (no Critical)        -> request-changes
+               - Minor findings only, or none           -> approve
+             A Major finding is defined as "should fix", so it must not leave
+             the PR with every check green and nothing to stop a merge. Use
+             `comment` only when you have no Critical and no Major findings
+             but still want to say something that is not an approval.
+             Approve ONLY with zero Critical and zero Major findings — a
+             request-changes verdict blocks merge via a required status check,
+             so the verdict must mean exactly what it says. Output nothing
+             after the review body.
              Put all findings in that single review body, grouped by severity,
              each with file:line and a concrete fix. Do not post additional
              comments or extra reviews.
+             A severity section with no findings must open with `_None._` as
+             its first line. Write any commentary AFTER that marker, never in
+             place of it: a status check reads the marker as the section
+             declaring itself empty, and recapping a fixed issue means quoting
+             its file:line, which is indistinguishable from raising one.
 
           Environment note: Bash here is scoped to read-only commands —
           neither \`gh api\` nor \`gh pr review\` is available, so your system
@@ -683,36 +695,124 @@ jobs:
           # CLOSED with a distinct message: "cannot determine the review state"
           # is a different fact from "no review exists", and the gate must not
           # pass blind on either.
-          STATE=""
+          # `body` as well as `state`: the verdict line is model output, so the body is
+          # the only place the gate can check that the verdict matches the findings.
+          PAYLOAD=""
           for attempt in 1 2 3; do
-            if STATE=$(gh api graphql -f query='
+            if PAYLOAD=$(gh api graphql -f query='
             {
               repository(owner: '"\"${OWNER}\""', name: '"\"${REPO_NAME}\""') {
                 pullRequest(number: '"${PR_NUMBER}"') {
-                  reviews(last: 100) { nodes { state commit { oid } } }
+                  reviews(last: 100) { nodes { state body commit { oid } } }
                 }
               }
-            }' --jq '
-              [.data.repository.pullRequest.reviews.nodes[]
-                | select(.commit.oid == env.HEAD_SHA) | .state] | last // "NONE"
-            '); then
+            }'); then
               break
             fi
-            STATE=""
+            PAYLOAD=""
             echo "::warning title=Review-state fetch failed::attempt ${attempt}/3 querying review state — retrying."
             # Not `[ ... ] && sleep`: as a bare statement that list returns
             # non-zero on the final attempt, which is needlessly close to a
             # set -e edge case.
             if [ "$attempt" -lt 3 ]; then sleep $((attempt * 5)); fi
           done
-          if [ -z "$STATE" ]; then
+          if [ -z "$PAYLOAD" ]; then
             echo "::error title=Cannot determine review state::gh api graphql failed 3 times, so the gate cannot tell whether the reviewer requested changes. Failing closed rather than passing blind — re-run this job, or push a commit to retrigger."
             exit 1
           fi
+          STATE=$(printf '%s' "$PAYLOAD" | jq -r '
+            [.data.repository.pullRequest.reviews.nodes[]
+              | select(.commit.oid == env.HEAD_SHA) | .state] | last // "NONE"')
+          BODY=$(printf '%s' "$PAYLOAD" | jq -r '
+            [.data.repository.pullRequest.reviews.nodes[]
+              | select(.commit.oid == env.HEAD_SHA) | .body] | last // ""')
           echo "latest review state on $HEAD_SHA: $STATE  (review job: ${REVIEW_RESULT}, token: ${HAS_TOKEN})"
 
           if [ "$STATE" = "CHANGES_REQUESTED" ]; then
             echo "::error title=Reviewer requested changes::the automated review on $HEAD_SHA requested changes — address the findings or push a fix to trigger a fresh review."
+            exit 1
+          fi
+
+          # Backstop: a review can LIST Critical or Major findings and still carry
+          # `approve` or `comment`, because the verdict line is model output. Both
+          # severities block by the mapping in plugin/agents/reviewer.md ("Verdict
+          # rules"), so enforce that from the posted body instead of trusting the
+          # verdict alone. Observed on PR #55: one Major finding, verdict `comment`,
+          # every check green and nothing stopping a merge.
+          #
+          # A line counts as a finding only if it satisfies BOTH tests:
+          #
+          #   1. it OPENS a structured header — `**` (the bolded header this reviewer
+          #      bot emits in practice) or `[` (the form plugin/agents/reviewer.md
+          #      specifies under "Output Format": `- [file:line] Issue — Fix`), with an
+          #      optional bullet before it; and
+          #   2. it CITES a file:line somewhere on the line — a colon followed by a
+          #      digit, per the workflow prompt above, which requires every finding to
+          #      carry "file:line and a concrete fix" — once URLs have been removed
+          #      from the line, because a URL authority carries a colon-digit of its
+          #      own: `[Jira](https://host.corp.com:8443/x)` would otherwise read as a
+          #      citation and red-gate a clean review (test G6e). Narrowing the
+          #      citation pattern to `[^/][^[:space:]]:[0-9]` instead does NOT work —
+          #      the character before `m:8443` is `o`, not the slash — besides being
+          #      an unterminated regex literal in awk unless the slash is escaped.
+          #
+          # Test 1 alone is not enough, and test 2 is what this PR learned. Requiring
+          # only the bolded header missed reviewer.md's documented plain-bullet format
+          # outright. Accepting any `**` line then over-corrected: observed on this
+          # PR's own run 48685933338, an APPROVING review wrote its Major section as
+          # "_None._ Both previously-raised Major issues are now fixed:" followed by
+          # two BOLDED PROSE paragraphs recapping the fixes, and the gate red-gated a
+          # clean PR. PR #50 produced the same class of false positive with "None."
+          # plus an explanation. Prose inside a findings section is not a finding, and
+          # the file:line citation is what separates the two: a recap names a file but
+          # no line, a finding names both.
+          #
+          # A finding written with no line number falls through to the verdict mapping
+          # — the pre-existing behaviour, not a new hole — and that is the cheaper
+          # direction to err in, because red-gating an approved PR blocks merges while
+          # this only declines to second-guess the verdict.
+          #
+          # Test 3, the one that ends the pattern-chasing: an explicit none-marker as a
+          # section's first content line means the section is DECLARING it has no
+          # findings, so stop reading it. Everything after is commentary, and
+          # commentary about a fixed issue quotes the issue — observed on run
+          # 48697508829, where an approving review's Major section wrote "_None._" and
+          # then recapped a fixed gate bug by quoting `host.corp.com:8443`, which is a
+          # citation by every formatting test above because it IS one, lifted from the
+          # finding it describes. No heuristic over prose can separate a quoted
+          # citation from a live one; the marker can, because the reviewer wrote it on
+          # purpose. The prompt below therefore requires it, which makes it a contract
+          # rather than an observed habit.
+          #
+          # The trade-off that buys: a section that says "_None._" and then lists a
+          # real finding anyway is not caught here (test G6g pins it). That body
+          # contradicts itself, and the verdict mapping — Critical or Major ->
+          # request-changes — is still the primary gate; this backstop exists only for
+          # the mapping being ignored, which is not the same failure.
+          #
+          # Tests: G4/G4b both finding forms, G6/G6b/G6c/G6d/G6e/G6f the prose shapes,
+          # G6g the declared hole.
+          BLOCKING=$(printf '%s\n' "$BODY" | awk '
+            /^#+[[:space:]]*(Critical|Major)[[:space:]]+Issues/ { inside=1; first=1; next }
+            /^#+[[:space:]]/ { inside=0 }
+            inside && /^[[:space:]]*$/ { next }
+            inside && first {
+              first = 0
+              # Not `[Nn]one\b`: in awk ERE `\b` is a BACKSPACE, not a word
+              # boundary, so that pattern silently never matches and the whole
+              # short-circuit becomes dead code (caught by test G6f). The class
+              # below is the portable spelling, and still rejects "nonexistent".
+              if ($0 ~ /^[[:space:]]*[_*]*[Nn]one([^[:alnum:]]|$)/) { inside = 0; next }
+            }
+            inside && /^[[:space:]]*([-*+][[:space:]]+)?(\*\*|\[)/ {
+              cite = $0
+              gsub(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^[:space:])]+/, "", cite)
+              if (cite ~ /[^[:space:]]:[0-9]/) { found = 1 }
+            }
+            END { print (found ? "yes" : "no") }
+          ')
+          if [ "$BLOCKING" = "yes" ]; then
+            echo "::error title=Blocking findings with a non-blocking verdict::the review on $HEAD_SHA lists Critical or Major findings, but its verdict was ${STATE}. Both severities block by the mapping in plugin/agents/reviewer.md. Address the findings, then push to trigger a fresh review."
             exit 1
           fi
 

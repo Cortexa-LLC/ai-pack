@@ -179,6 +179,12 @@ Use this exact structure:
 - [brief list]
 ```
 
+**A severity section with no findings opens with `_None._` on its own first line.**
+Put any commentary after that marker, never in place of it. Automation reads the
+marker as the section declaring itself empty, and it has to: recapping a fixed issue
+means quoting its `file:line`, which no formatting rule can tell apart from raising a
+new one. A section that omits the marker is read as listing findings.
+
 Max 3 sentences per issue. No preambles or disclaimers.
 
 ---
