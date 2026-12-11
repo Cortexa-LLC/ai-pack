@@ -13,6 +13,18 @@ for the manifest version.
 
 ### Fixed
 
+- **A flaky timing assertion in the event-wait harness.** `date +%s` truncates, so a
+  non-sleeping path that straddled a second boundary read as 1s elapsed and failed
+  "did not sleep" against `POLL_SECS=1` — reproduced once in eight local runs. The
+  poll is now 3s with a threshold of 2, which leaves no ambiguous value.
+- **The review gate's findings backstop read a quoted citation as a live one.** An
+  approving review that declares a severity section `_None._` and then recaps a fixed
+  issue has to quote that issue's `file:line`, and no formatting rule can tell a
+  quoted citation from a raised one — it is the same citation. Observed on PR #55's
+  own run 48697508829, which red-gated the PR at 14 of 15 checks green. A severity
+  section now opens with `_None._` when it has no findings, in both the CI prompt and
+  `plugin/agents/reviewer.md`, and the gate stops reading a section that declares
+  itself empty.
 - **An unresolved `mergeable` made every variant reach for the wrong explanation.**
   `UNKNOWN` was retried without bound, and what each variant said on giving up named
   something it had never observed: the skill blamed CI or the reviewer at

@@ -346,6 +346,11 @@ jobs:
              Put all findings in that single review body, grouped by severity,
              each with file:line and a concrete fix. Do not post additional
              comments or extra reviews.
+             A severity section with no findings must open with `_None._` as
+             its first line. Write any commentary AFTER that marker, never in
+             place of it: a status check reads the marker as the section
+             declaring itself empty, and recapping a fixed issue means quoting
+             its file:line, which is indistinguishable from raising one.
 
           Environment note: Bash here is scoped to read-only commands —
           neither \`gh api\` nor \`gh pr review\` is available, so your system
@@ -767,10 +772,38 @@ jobs:
           # direction to err in, because red-gating an approved PR blocks merges while
           # this only declines to second-guess the verdict.
           #
-          # Tests: G4/G4b both finding forms, G6/G6b/G6c/G6d/G6e the prose shapes.
+          # Test 3, the one that ends the pattern-chasing: an explicit none-marker as a
+          # section's first content line means the section is DECLARING it has no
+          # findings, so stop reading it. Everything after is commentary, and
+          # commentary about a fixed issue quotes the issue — observed on run
+          # 48697508829, where an approving review's Major section wrote "_None._" and
+          # then recapped a fixed gate bug by quoting `host.corp.com:8443`, which is a
+          # citation by every formatting test above because it IS one, lifted from the
+          # finding it describes. No heuristic over prose can separate a quoted
+          # citation from a live one; the marker can, because the reviewer wrote it on
+          # purpose. The prompt below therefore requires it, which makes it a contract
+          # rather than an observed habit.
+          #
+          # The trade-off that buys: a section that says "_None._" and then lists a
+          # real finding anyway is not caught here (test G6g pins it). That body
+          # contradicts itself, and the verdict mapping — Critical or Major ->
+          # request-changes — is still the primary gate; this backstop exists only for
+          # the mapping being ignored, which is not the same failure.
+          #
+          # Tests: G4/G4b both finding forms, G6/G6b/G6c/G6d/G6e/G6f the prose shapes,
+          # G6g the declared hole.
           BLOCKING=$(printf '%s\n' "$BODY" | awk '
-            /^#+[[:space:]]*(Critical|Major)[[:space:]]+Issues/ { inside=1; next }
+            /^#+[[:space:]]*(Critical|Major)[[:space:]]+Issues/ { inside=1; first=1; next }
             /^#+[[:space:]]/ { inside=0 }
+            inside && /^[[:space:]]*$/ { next }
+            inside && first {
+              first = 0
+              # Not `[Nn]one\b`: in awk ERE `\b` is a BACKSPACE, not a word
+              # boundary, so that pattern silently never matches and the whole
+              # short-circuit becomes dead code (caught by test G6f). The class
+              # below is the portable spelling, and still rejects "nonexistent".
+              if ($0 ~ /^[[:space:]]*[_*]*[Nn]one([^[:alnum:]]|$)/) { inside = 0; next }
+            }
             inside && /^[[:space:]]*([-*+][[:space:]]+)?(\*\*|\[)/ {
               cite = $0
               gsub(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^[:space:])]+/, "", cite)

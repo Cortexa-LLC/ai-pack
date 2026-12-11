@@ -184,6 +184,48 @@ _None._
 [The tracker](https://tracker.example.invalid:8443/browse/PROJ-42) has the follow-up.
 EOF
 
+# Verbatim shape from run 48697508829: an approving review whose Major section
+# declares _None._ and then recaps a FIXED gate bug by quoting the very host:port
+# that bug was about. The quoted citation is a real citation -- it was lifted from
+# the finding -- so no formatting test can tell it from a live one. Only the marker
+# can, which is why the marker is now a contract in the prompt.
+cat > "$WORK/bodies/none-plus-quoted-citation.md" <<'EOF'
+## Critical Issues
+
+_None._
+
+## Major Issues
+
+_None._
+
+All three previously-raised blockers from the prior rounds are verified fixed:
+
+**Previously blocked (now fixed): URL-with-port false positive in awk backstop.** The gate now strips all `scheme://…` URLs from the line before the `[^[:space:]]:[0-9]` citation test, defeating `host.corp.com:8443`. G6e exercises this exact fixture.
+
+## Minor Issues
+- a nit
+EOF
+
+# The hole the marker contract deliberately opens, pinned so it stays visible: a
+# section that declares _None._ and then lists a real finding anyway. That body
+# contradicts itself, and the verdict mapping is still the primary gate.
+cat > "$WORK/bodies/none-then-real-finding.md" <<'EOF'
+## Major Issues
+
+_None._
+
+**`plugin/agents/pr-shepherd.md:624` — CONFLICTING can be masked**
+EOF
+
+# A section that says None without the underscores, which the bot also emits.
+cat > "$WORK/bodies/bare-none-plus-recap.md" <<'EOF'
+## Major Issues
+
+None.
+
+**Fixed:** the earlier finding at `tests/review-gate/run.sh:117` is resolved.
+EOF
+
 # ------------------------------------------------------------------ stub gh
 # Needs python3 only to JSON-encode a review body for the stub below. Present on
 # ubuntu-latest and macOS, which are the only platforms this harness runs on.
@@ -275,6 +317,48 @@ echo "G6e approve whose prose link has a URL PORT -> gate passes"
 rc=$(gate APPROVED "$WORK/bodies/none-plus-port-url.md")
 chk "exit" "$rc" "0"
 chk "no blocking error" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
+
+echo "G6f approve that recaps a fixed issue by QUOTING its citation -> gate passes"
+# Regression guard for run 48697508829, which red-gated this PR at 14/15 green. The
+# recap quotes `host.corp.com:8443`; every formatting test calls that a citation,
+# because it is one. The section's _None._ marker is the only thing that separates a
+# quoted citation from a raised one.
+rc=$(gate APPROVED "$WORK/bodies/none-plus-quoted-citation.md")
+chk "exit" "$rc" "0"
+chk "no blocking error" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
+
+echo "G6f2 the marker needs no underscores, and may carry prose on its own line"
+rc=$(gate APPROVED "$WORK/bodies/bare-none-plus-recap.md")
+chk "exit" "$rc" "0"
+chk "no blocking error" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
+
+echo "G6g DECLARED HOLE: _None._ followed by a real finding is NOT caught here"
+# Pinned on purpose rather than left to be discovered. A body that declares a section
+# empty and then fills it contradicts itself; the Critical/Major -> request-changes
+# mapping is the primary gate, and this backstop only covers that mapping being
+# ignored. If this assertion ever flips, the marker short-circuit was removed and the
+# G6f class of false positive is back.
+rc=$(gate APPROVED "$WORK/bodies/none-then-real-finding.md")
+chk "exit" "$rc" "0"
+chk "gate stayed quiet" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
+
+echo "G6h a findings section with NO marker still blocks (the marker is required)"
+# The contract cuts both ways: no marker means the section is declaring content, so
+# the citation test applies as before. This is G2 re-read as a marker test.
+rc=$(gate APPROVED "$WORK/bodies/major.md")
+chk "exit" "$rc" "1"
+chk "blocking error" "$(grep -c 'Blocking findings' "$WORK/out")" "1"
+
+echo "G6i prompt and reviewer.md both require the marker, so the gate can rely on it"
+chk "prompt mandates _None._" \
+  "$([ "$(grep -cF 'must open with `_None._` as' "$WF")" -ge 1 ] && echo yes)" "yes"
+chk "prompt says commentary goes after it" \
+  "$([ "$(grep -c 'Write any commentary AFTER that marker' "$WF")" -ge 1 ] && echo yes)" "yes"
+# Same parity discipline as G13: the CI prompt and the shipped agent must not
+# diverge, or a consumer's reviewer writes bodies this gate misreads.
+chk "reviewer.md requires it too" \
+  "$([ "$(grep -cF 'opens with `_None._` on its own first line' "$REVIEWER")" -ge 1 ] && echo yes)" "yes"
+echo
 
 echo "G7 free-form approval with no section headings -> gate passes"
 chk "exit" "$(gate APPROVED "$WORK/bodies/freeform.md")" "0"
