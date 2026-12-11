@@ -174,8 +174,19 @@ _None._ Both previously-raised Major issues are now fixed:
 ## Minor Issues
 - a nit
 EOF
+# A URL with an explicit port carries a colon-digit of its own, so the file:line test
+# has to ignore URLs. `https://host.corp.com:8443/x` is not a citation.
+cat > "$WORK/bodies/none-plus-port-url.md" <<'EOF'
+## Major Issues
+
+_None._
+
+[The tracker](https://tracker.example.invalid:8443/browse/PROJ-42) has the follow-up.
+EOF
 
 # ------------------------------------------------------------------ stub gh
+# Needs python3 only to JSON-encode a review body for the stub below. Present on
+# ubuntu-latest and macOS, which are the only platforms this harness runs on.
 mkdir -p "$WORK/bin"
 cat > "$WORK/bin/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -253,6 +264,15 @@ echo "G6d approve that recaps fixed issues as bolded prose -> gate passes"
 # Regression guard for run 48685933338, where this exact body red-gated an approved,
 # otherwise-green PR. A recap names a file but no line; a finding names both.
 rc=$(gate APPROVED "$WORK/bodies/none-plus-bold-recap.md")
+chk "exit" "$rc" "0"
+chk "no blocking error" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
+
+echo "G6e approve whose prose link has a URL PORT -> gate passes"
+# `:8443` is a port, not a line number. Raised in review against the commit that
+# introduced the file:line test; the suggested narrowing to `[^/][^[:space:]]:[0-9]`
+# does not fix it (the character before `m:8443` is `o`), so the gate strips URLs off
+# the line before looking for a citation.
+rc=$(gate APPROVED "$WORK/bodies/none-plus-port-url.md")
 chk "exit" "$rc" "0"
 chk "no blocking error" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
 

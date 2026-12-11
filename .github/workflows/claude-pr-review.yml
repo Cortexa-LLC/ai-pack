@@ -743,7 +743,13 @@ jobs:
           #      optional bullet before it; and
           #   2. it CITES a file:line somewhere on the line — a colon followed by a
           #      digit, per the workflow prompt above, which requires every finding to
-          #      carry "file:line and a concrete fix".
+          #      carry "file:line and a concrete fix" — once URLs have been removed
+          #      from the line, because a URL authority carries a colon-digit of its
+          #      own: `[Jira](https://host.corp.com:8443/x)` would otherwise read as a
+          #      citation and red-gate a clean review (test G6e). Narrowing the
+          #      citation pattern to `[^/][^[:space:]]:[0-9]` instead does NOT work —
+          #      the character before `m:8443` is `o`, not the slash — besides being
+          #      an unterminated regex literal in awk unless the slash is escaped.
           #
           # Test 1 alone is not enough, and test 2 is what this PR learned. Requiring
           # only the bolded header missed reviewer.md's documented plain-bullet format
@@ -761,12 +767,15 @@ jobs:
           # direction to err in, because red-gating an approved PR blocks merges while
           # this only declines to second-guess the verdict.
           #
-          # Tests: G4/G4b both finding forms, G6/G6b/G6c/G6d the prose shapes.
+          # Tests: G4/G4b both finding forms, G6/G6b/G6c/G6d/G6e the prose shapes.
           BLOCKING=$(printf '%s\n' "$BODY" | awk '
             /^#+[[:space:]]*(Critical|Major)[[:space:]]+Issues/ { inside=1; next }
             /^#+[[:space:]]/ { inside=0 }
-            inside && /^[[:space:]]*([-*+][[:space:]]+)?(\*\*|\[)/ \
-                   && /[^[:space:]]:[0-9]/ { found=1 }
+            inside && /^[[:space:]]*([-*+][[:space:]]+)?(\*\*|\[)/ {
+              cite = $0
+              gsub(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^[:space:])]+/, "", cite)
+              if (cite ~ /[^[:space:]]:[0-9]/) { found = 1 }
+            }
             END { print (found ? "yes" : "no") }
           ')
           if [ "$BLOCKING" = "yes" ]; then

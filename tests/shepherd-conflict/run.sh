@@ -123,7 +123,9 @@ echo "C6 fetch fails (network/auth) -> unknown, never clean, and says so"
 out="$(GH_FAIL=1 GH_MERGEABLE=MERGEABLE read_mergeability 2>&1)"
 chk "MERGE_UNKNOWN" "$MERGE_UNKNOWN" "1"
 chk "CONFLICTED" "$CONFLICTED" "0"
-chk "warns" "$(printf '%s' "$out" | grep -ci 'unknown')" "1"
+# -q, not -c against an exact count: the assertion is "it says unknown", and counting
+# lines would start failing if the warning were ever reflowed onto two.
+chk "warns" "$(printf '%s' "$out" | grep -qi 'unknown' && echo yes)" "yes"
 echo
 
 echo "=== Agent can_merge: three values, never a failure ==="
