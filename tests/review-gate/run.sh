@@ -130,14 +130,46 @@ _None._
 - [x.md:4] — bullet without bold
 EOF
 # Guard for the bracket form's false-positive edge: prose that OPENS with a markdown
-# link is not a finding. `[the docs](...)` has no colon inside the brackets, which is
-# why the gate's pattern requires one.
+# link is not a finding. A link carries no file:line citation, which is what the
+# gate's second test requires.
 cat > "$WORK/bodies/none-plus-link.md" <<'EOF'
 ## Major Issues
 
 None.
 
 [The design note](https://example.invalid/x) explains why the asymmetry is deliberate.
+
+## Minor Issues
+- a nit
+EOF
+# Same shape, but the link's bracket text itself contains a colon. An earlier draft
+# keyed on "a colon inside the brackets" and would have counted this as a finding.
+cat > "$WORK/bodies/none-plus-colon-link.md" <<'EOF'
+## Major Issues
+
+_None._
+
+[Section: mergeability](https://example.invalid/d) covers the asymmetry in full.
+
+## Minor Issues
+- a nit
+EOF
+# The REAL false positive, from this PR's own run 48685933338: an APPROVING review
+# whose Major section says "_None._" and then recaps the now-fixed issues as BOLDED
+# PROSE. Each recap names a file but no line number. A gate that counted any `**`
+# line red-gated this clean PR, which is why a file:line citation is required.
+cat > "$WORK/bodies/none-plus-bold-recap.md" <<'EOF'
+## Critical Issues
+
+_None._
+
+## Major Issues
+
+_None._ Both previously-raised Major issues are now fixed:
+
+**Previously blocked (now fixed): `plugin/agents/pr-shepherd.md` — mid-loop conflict masked by terminal-verdict guard.** The done-check now calls `can_merge()` and exits on `CONFLICTING`.
+
+**Previously blocked (now fixed): `claude-pr-review.yml` — gate backstop missed `[file:line]` finding format.** The awk pattern now accepts both forms.
 
 ## Minor Issues
 - a nit
@@ -209,6 +241,18 @@ echo "G6b approve whose prose opens with a markdown link -> gate passes"
 # A line starting `[text](url)` is prose, not a `[file:line]` finding; the gate's
 # colon requirement is what keeps these apart.
 rc=$(gate APPROVED "$WORK/bodies/none-plus-link.md")
+chk "exit" "$rc" "0"
+chk "no blocking error" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
+
+echo "G6c approve whose prose link has a colon inside the brackets -> gate passes"
+rc=$(gate APPROVED "$WORK/bodies/none-plus-colon-link.md")
+chk "exit" "$rc" "0"
+chk "no blocking error" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
+
+echo "G6d approve that recaps fixed issues as bolded prose -> gate passes"
+# Regression guard for run 48685933338, where this exact body red-gated an approved,
+# otherwise-green PR. A recap names a file but no line; a finding names both.
+rc=$(gate APPROVED "$WORK/bodies/none-plus-bold-recap.md")
 chk "exit" "$rc" "0"
 chk "no blocking error" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
 

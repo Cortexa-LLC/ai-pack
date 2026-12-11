@@ -735,26 +735,38 @@ jobs:
           # verdict alone. Observed on PR #55: one Major finding, verdict `comment`,
           # every check green and nothing stopping a merge.
           #
-          # Counts only STRUCTURED finding headers, in EITHER of the two forms a
-          # review actually uses:
-          #   - `**...**`      the bolded header this reviewer bot emits in practice
-          #   - `[file:line]`  the form plugin/agents/reviewer.md specifies under
-          #                    "Output Format" (`- [file:line] Issue — Fix`)
-          # Matching only the bolded one left the documented format undetected, so a
-          # review written exactly as specified could list Major findings, keep a
-          # non-blocking verdict, and sail through this backstop.
+          # A line counts as a finding only if it satisfies BOTH tests:
           #
-          # The bracket form requires a COLON inside the brackets, which every
-          # file:line reference has. That is deliberate: `\[[^][]*:` matches
-          # `- [x.md:4] ...` but not a prose line opening with a markdown link such as
-          # `[the docs](...) explain why`. Prose inside the section is not a finding —
-          # an approving review legitimately writes "None." and then explains why
-          # (PR #50 did exactly that), and counting prose would red-gate a clean PR.
-          # Tests G4/G4b cover both finding forms and G6/G6b the two prose shapes.
+          #   1. it OPENS a structured header — `**` (the bolded header this reviewer
+          #      bot emits in practice) or `[` (the form plugin/agents/reviewer.md
+          #      specifies under "Output Format": `- [file:line] Issue — Fix`), with an
+          #      optional bullet before it; and
+          #   2. it CITES a file:line somewhere on the line — a colon followed by a
+          #      digit, per the workflow prompt above, which requires every finding to
+          #      carry "file:line and a concrete fix".
+          #
+          # Test 1 alone is not enough, and test 2 is what this PR learned. Requiring
+          # only the bolded header missed reviewer.md's documented plain-bullet format
+          # outright. Accepting any `**` line then over-corrected: observed on this
+          # PR's own run 48685933338, an APPROVING review wrote its Major section as
+          # "_None._ Both previously-raised Major issues are now fixed:" followed by
+          # two BOLDED PROSE paragraphs recapping the fixes, and the gate red-gated a
+          # clean PR. PR #50 produced the same class of false positive with "None."
+          # plus an explanation. Prose inside a findings section is not a finding, and
+          # the file:line citation is what separates the two: a recap names a file but
+          # no line, a finding names both.
+          #
+          # A finding written with no line number falls through to the verdict mapping
+          # — the pre-existing behaviour, not a new hole — and that is the cheaper
+          # direction to err in, because red-gating an approved PR blocks merges while
+          # this only declines to second-guess the verdict.
+          #
+          # Tests: G4/G4b both finding forms, G6/G6b/G6c/G6d the prose shapes.
           BLOCKING=$(printf '%s\n' "$BODY" | awk '
             /^#+[[:space:]]*(Critical|Major)[[:space:]]+Issues/ { inside=1; next }
             /^#+[[:space:]]/ { inside=0 }
-            inside && /^[[:space:]]*([-*+][[:space:]]+)?(\*\*|\[[^][]*:)/ { found=1 }
+            inside && /^[[:space:]]*([-*+][[:space:]]+)?(\*\*|\[)/ \
+                   && /[^[:space:]]:[0-9]/ { found=1 }
             END { print (found ? "yes" : "no") }
           ')
           if [ "$BLOCKING" = "yes" ]; then

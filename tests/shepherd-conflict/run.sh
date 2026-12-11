@@ -152,6 +152,14 @@ chk "agent done check requires MERGEABLE" \
   "$([ "$(grep -c 'MERGE_STATE" = "MERGEABLE"' "$AGENT")" -ge 1 ] && echo yes)" "yes"
 chk "workflow exits conflicted before merge-ready" \
   "$(awk '/outcome: .conflicted./{c=NR} /outcome: .merge-ready./{m=NR} END{print (c>0 && c<m) ? "yes" : "no"}' "$WORKFLOW")" "yes"
+# UNKNOWN mergeability must gate merge-ready in the workflow too, not only in the
+# skill's Route A. The variants are independent state machines: the skill's guard is
+# no safety net for the workflow, so a clean verdict plus unresolved mergeability
+# would otherwise be reported as merge-ready.
+chk "workflow round schema carries mergeUnknown" \
+  "$([ "$(grep -c 'mergeUnknown' "$WORKFLOW")" -ge 3 ] && echo yes)" "yes"
+chk "workflow merge-ready requires resolved mergeability" \
+  "$([ "$(grep -cF 'r.verdictClean && !r.mergeUnknown' "$WORKFLOW")" -ge 1 ] && echo yes)" "yes"
 
 echo "T2b a mid-loop conflict EXITS, it is not just announced"
 # The defect this catches (found in review, not by this harness): the done check had a

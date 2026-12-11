@@ -35,7 +35,7 @@ const MIN_ROUNDS = 5                    // floor for declaring 'stuck' only — 
 const ROUND_SCHEMA = {
   type: 'object',
   required: ['headSha', 'verdictClean', 'criticalCount', 'majorCount', 'minorCount',
-             'findingTitles', 'pushedFix', 'blockedOnOwner', 'conflicted'],
+             'findingTitles', 'pushedFix', 'blockedOnOwner', 'conflicted', 'mergeUnknown'],
   properties: {
     headSha:       { type: 'string',  description: 'PR head SHA after this round' },
     verdictClean:  { type: 'boolean', description: 'true iff the latest review ON THE CURRENT HEAD has zero Critical and zero Major findings' },
@@ -46,6 +46,7 @@ const ROUND_SCHEMA = {
     pushedFix:     { type: 'boolean', description: 'true if this round pushed a commit' },
     blockedOnOwner:{ type: 'boolean', description: 'true if progress requires an action only the owner can take (secrets, settings, org)' },
     conflicted:    { type: 'boolean', description: 'true iff `gh pr view --json mergeable` is CONFLICTING. Route on `mergeable` ONLY, never on mergeStateStatus, which says BLOCKED for ordinary unsatisfied branch protection. UNKNOWN is not conflicted and not clean: re-read it' },
+    mergeUnknown:  { type: 'boolean', description: 'true iff `mergeable` was still UNKNOWN after the re-read in step 0. Unknown is not clean: the loop declines to call the PR merge-ready while it holds' },
     blockedReason: { type: 'string' },
     notes:         { type: 'string', description: 'one-paragraph round summary: what was fixed, what was disputed with evidence' },
   },
@@ -57,7 +58,7 @@ const repoLine = repo
 const roundPrompt = (round) => `You are round ${round} of a deterministic shepherd loop for PR #${pr} (${repoLine}). Work in the checkout you are given; do not assume any particular filesystem path. The loop control lives outside you — do exactly one round, then return structured state. Do not decide to stop, continue, or "stand by"; the calling script decides.
 
 ONE ROUND =
-0. Can this PR still merge? \`gh pr view ${pr} --json mergeable -q .mergeable\`. CONFLICTING means return immediately with conflicted=true and pushedFix=false — do NOT rebase, merge the base branch, or pull; that rewrites a branch the owner may be working on. UNKNOWN is computed asynchronously and means unknown: re-read it once after a few seconds, and if it is still UNKNOWN carry on with the round rather than treating it as either answer. Never route on mergeStateStatus, which reports BLOCKED for ordinary unsatisfied branch protection as readily as DIRTY for a real conflict.
+0. Can this PR still merge? \`gh pr view ${pr} --json mergeable -q .mergeable\`. CONFLICTING means return immediately with conflicted=true and pushedFix=false — do NOT rebase, merge the base branch, or pull; that rewrites a branch the owner may be working on. UNKNOWN is computed asynchronously and means unknown: re-read it once after a few seconds, and if it is still UNKNOWN carry on with the round rather than treating it as either answer, but return mergeUnknown=true so the loop does not call the PR merge-ready on mergeability it never resolved. Set mergeUnknown=false whenever the re-read settled on MERGEABLE or CONFLICTING. Never route on mergeStateStatus, which reports BLOCKED for ordinary unsatisfied branch protection as readily as DIRTY for a real conflict.
 1. Sync: \`git fetch origin ${branch}\` and work on an alias branch: \`git checkout -B shepherd-round origin/${branch}\`. Current head: \`git rev-parse HEAD\`.
 2. Fetch the LATEST auto-review for the current head: \`gh api "repos/$REPO/pulls/${pr}/reviews"\` (with $REPO as resolved above) (match review commit_id to head; the reviewer posts as cortexa-llc-reviewer[bot] or github-actions[bot]). Also \`gh pr checks ${pr}\`.
    - If no review exists yet for the current head, BLOCK until one lands. Prefer the event stream: \`gh event listen --resource <pr-url> --event com.github.pull_request.review.submitted.v1 --timeout 15m\` (get <pr-url> from \`gh pr view ${pr} --json url -q .url\`). Exit 0 means an event arrived; exit 8 means the timeout elapsed; any other exit, or a \`gh\` that does not support the command, means fall back to finding the workflow run (\`gh run list --workflow=claude-pr-review.yml --branch ${branch}\`) and blocking on \`gh run watch <id>\`. Whatever happens, RE-FETCH the reviews afterwards and match on commit_id: the event never tells you which head was reviewed or what it concluded.
@@ -106,7 +107,12 @@ for (let round = 1; round <= HARD_CAP; round++) {
   // merge-ready, and saying so is the worst available answer (issue #51).
   if (r.conflicted) return { outcome: 'conflicted', rounds: round, head: r.headSha, history,
                              detail: 'PR conflicts with its base branch; a rebase is the owner\'s call' }
-  if (r.verdictClean) return { outcome: 'merge-ready', rounds: round, head: r.headSha, minorsRemaining: r.minorCount, history }
+  // `mergeUnknown` gates merge-ready for the same reason `conflicted` precedes it:
+  // a clean verdict on a PR whose mergeability GitHub has not finished computing is
+  // not a PR known to merge, and UNKNOWN is unknown rather than clean. Fall through
+  // to another round instead, which re-reads it; HARD_CAP bounds the retrying.
+  if (r.verdictClean && r.mergeUnknown) log(`round ${round}: verdict clean but mergeability still UNKNOWN — re-reading next round`)
+  if (r.verdictClean && !r.mergeUnknown) return { outcome: 'merge-ready', rounds: round, head: r.headSha, minorsRemaining: r.minorCount, history }
   if (r.blockedOnOwner) return { outcome: 'blocked-on-owner', rounds: round, reason: r.blockedReason, history }
 
   // Convergence: identical Critical+Major finding set with no count reduction = no progress.
