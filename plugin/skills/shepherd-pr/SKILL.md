@@ -57,7 +57,9 @@ IF ACTIONABLE == 0 AND THREAD_UNKNOWN == 0 AND CI_UNKNOWN == 0 AND CI all-termin
   → release tree lock → ✅ SUCCESS REPORT — stop, no wakeup   [checked before iter guards]
 
 IF iter >= MAX_ITER → ESCALATE (too many fix attempts) — stop, no wakeup
-IF wait_iter >= MAX_WAIT_ITER → ESCALATE (CI/reviewer stuck) — stop, no wakeup
+IF wait_iter >= MAX_WAIT_ITER AND CONFLICTED == 0 → ESCALATE (CI/reviewer stuck) — stop, no wakeup
+                                      # a conflict on the final wait pass belongs to
+                                      # route I, not to "the reviewer is stuck"
 IF same bot findings re-raised 2 consecutive passes → release tree lock → STUCK REPORT — stop, no wakeup  [A2]
 
 IF ACTIONABLE == 1:
@@ -345,12 +347,20 @@ if [ "$ITER" -ge "$MAX_ITER" ]; then
   echo "⚠️  Max fix iterations ($MAX_ITER) reached — escalating. Review PR #$PR manually."
   exit 1
 fi
-if [ "$WAIT_ITER" -ge "$MAX_WAIT_ITER" ]; then
+if [ "$WAIT_ITER" -ge "$MAX_WAIT_ITER" ] && [ "$CONFLICTED" -eq 0 ]; then
   # run the §Tree Lock release block here
   echo "⚠️  Max wait iterations ($MAX_WAIT_ITER) reached — CI or reviewer appears stuck. Review PR #$PR manually."
   exit 1
 fi
 ```
+
+**`CONFLICTED` short-circuits the wait escalation.** If a conflict develops on the
+same pass that `wait_iter` reaches `MAX_WAIT_ITER`, the unguarded escalation would fire
+first and report "CI or reviewer appears stuck" — the exact misdiagnosis Route I
+exists to remove, reintroduced by ordering. The guard above hands that pass to Route I
+instead. It is deliberately on the wait guard only: `MAX_ITER` counts *fix attempts*,
+and a conflicted PR that has also exhausted its fix budget has two problems worth
+reporting as the iteration escalation.
 
 **Convergence rule:** the budget is generous by design — clean convergence against a
 thorough automated reviewer routinely takes more than 5 fix rounds; 5 is the minimum

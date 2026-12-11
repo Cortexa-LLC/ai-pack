@@ -329,13 +329,20 @@ jobs:
                - Then a blank line, then the complete review body in markdown
                  (findings grouped by severity, each with file:line and a
                  concrete fix).
-             Choose the verdict from your findings:
+             Choose the verdict from your findings. This mapping is the one
+             in plugin/agents/reviewer.md under "Verdict rules" — the two must
+             not diverge:
                - any Critical finding                   -> request-changes
-               - any Major finding (no Critical)        -> comment
-               - zero Critical AND zero Major findings  -> approve
-             Approve ONLY on that last condition — a request-changes verdict
-             blocks merge via a required status check, so the verdict must
-             mean exactly what it says. Output nothing after the review body.
+               - any Major finding (no Critical)        -> request-changes
+               - Minor findings only, or none           -> approve
+             A Major finding is defined as "should fix", so it must not leave
+             the PR with every check green and nothing to stop a merge. Use
+             `comment` only when you have no Critical and no Major findings
+             but still want to say something that is not an approval.
+             Approve ONLY with zero Critical and zero Major findings — a
+             request-changes verdict blocks merge via a required status check,
+             so the verdict must mean exactly what it says. Output nothing
+             after the review body.
              Put all findings in that single review body, grouped by severity,
              each with file:line and a concrete fix. Do not post additional
              comments or extra reviews.
@@ -683,36 +690,65 @@ jobs:
           # CLOSED with a distinct message: "cannot determine the review state"
           # is a different fact from "no review exists", and the gate must not
           # pass blind on either.
-          STATE=""
+          # `body` as well as `state`: the verdict line is model output, so the body is
+          # the only place the gate can check that the verdict matches the findings.
+          PAYLOAD=""
           for attempt in 1 2 3; do
-            if STATE=$(gh api graphql -f query='
+            if PAYLOAD=$(gh api graphql -f query='
             {
               repository(owner: '"\"${OWNER}\""', name: '"\"${REPO_NAME}\""') {
                 pullRequest(number: '"${PR_NUMBER}"') {
-                  reviews(last: 100) { nodes { state commit { oid } } }
+                  reviews(last: 100) { nodes { state body commit { oid } } }
                 }
               }
-            }' --jq '
-              [.data.repository.pullRequest.reviews.nodes[]
-                | select(.commit.oid == env.HEAD_SHA) | .state] | last // "NONE"
-            '); then
+            }'); then
               break
             fi
-            STATE=""
+            PAYLOAD=""
             echo "::warning title=Review-state fetch failed::attempt ${attempt}/3 querying review state — retrying."
             # Not `[ ... ] && sleep`: as a bare statement that list returns
             # non-zero on the final attempt, which is needlessly close to a
             # set -e edge case.
             if [ "$attempt" -lt 3 ]; then sleep $((attempt * 5)); fi
           done
-          if [ -z "$STATE" ]; then
+          if [ -z "$PAYLOAD" ]; then
             echo "::error title=Cannot determine review state::gh api graphql failed 3 times, so the gate cannot tell whether the reviewer requested changes. Failing closed rather than passing blind — re-run this job, or push a commit to retrigger."
             exit 1
           fi
+          STATE=$(printf '%s' "$PAYLOAD" | jq -r '
+            [.data.repository.pullRequest.reviews.nodes[]
+              | select(.commit.oid == env.HEAD_SHA) | .state] | last // "NONE"')
+          BODY=$(printf '%s' "$PAYLOAD" | jq -r '
+            [.data.repository.pullRequest.reviews.nodes[]
+              | select(.commit.oid == env.HEAD_SHA) | .body] | last // ""')
           echo "latest review state on $HEAD_SHA: $STATE  (review job: ${REVIEW_RESULT}, token: ${HAS_TOKEN})"
 
           if [ "$STATE" = "CHANGES_REQUESTED" ]; then
             echo "::error title=Reviewer requested changes::the automated review on $HEAD_SHA requested changes — address the findings or push a fix to trigger a fresh review."
+            exit 1
+          fi
+
+          # Backstop: a review can LIST Critical or Major findings and still carry
+          # `approve` or `comment`, because the verdict line is model output. Both
+          # severities block by the mapping in plugin/agents/reviewer.md ("Verdict
+          # rules"), so enforce that from the posted body instead of trusting the
+          # verdict alone. Observed on PR #55: one Major finding, verdict `comment`,
+          # every check green and nothing stopping a merge.
+          #
+          # Counts only STRUCTURED finding headers — the template's bolded header
+          # carrying file:line. Prose inside the section is not a finding: an
+          # approving review legitimately writes "None." and then explains why (PR #50
+          # did exactly that), and counting prose would red-gate a clean PR. A finding
+          # written without that header falls through to the verdict mapping, which is
+          # the pre-existing behaviour rather than a new hole.
+          BLOCKING=$(printf '%s\n' "$BODY" | awk '
+            /^#+[[:space:]]*(Critical|Major)[[:space:]]+Issues/ { inside=1; next }
+            /^#+[[:space:]]/ { inside=0 }
+            inside && /^[[:space:]]*([-*+][[:space:]]+)?\*\*/ { found=1 }
+            END { print (found ? "yes" : "no") }
+          ')
+          if [ "$BLOCKING" = "yes" ]; then
+            echo "::error title=Blocking findings with a non-blocking verdict::the review on $HEAD_SHA lists Critical or Major findings, but its verdict was ${STATE}. Both severities block by the mapping in plugin/agents/reviewer.md. Address the findings, then push to trigger a fresh review."
             exit 1
           fi
 

@@ -153,6 +153,24 @@ chk "agent done check requires MERGEABLE" \
 chk "workflow exits conflicted before merge-ready" \
   "$(awk '/outcome: .conflicted./{c=NR} /outcome: .merge-ready./{m=NR} END{print (c>0 && c<m) ? "yes" : "no"}' "$WORKFLOW")" "yes"
 
+echo "T2b a mid-loop conflict EXITS, it is not just announced"
+# The defect this catches (found in review, not by this harness): the done check had a
+# comment saying "report blocked and STOP" over code that fell through, so a conflict
+# landing mid-loop reached the terminal-verdict guard -- which did not test
+# MERGE_STATE -- and the agent exited blaming the reviewer.
+chk "done check exits on CONFLICTING" "$(awk '
+  /MERGE_STATE=\$\(can_merge\)/ { seen=1 }
+  seen && /MERGE_STATE" = "CONFLICTING"/ { armed=1 }
+  armed && /exit 0/ { print "yes"; exit }
+  seen && /VERDICT" != "APPROVED"/ { exit }     # reached the verdict guard first
+' "$AGENT")" "yes"
+# The guard spans several continued lines with MERGE_STATE above VERDICT, so look in a
+# small window before the verdict test rather than at a single line.
+chk "terminal-verdict guard also tests MERGE_STATE" \
+  "$([ "$(grep -B3 'VERDICT" != "APPROVED"' "$AGENT" | grep -c 'MERGE_STATE" = "MERGEABLE"')" -ge 1 ] && echo yes)" "yes"
+chk "skill wait escalation yields to a conflict" \
+  "$([ "$(grep -c 'WAIT_ITER" -ge "$MAX_WAIT_ITER" ] && \[ "$CONFLICTED" -eq 0' "$SKILL")" -ge 1 ] && echo yes)" "yes"
+
 echo "T3 no variant resolves the conflict itself"
 for f in "$SKILL" "$AGENT" "$WORKFLOW"; do
   chk "$(basename "$f") forbids it" \

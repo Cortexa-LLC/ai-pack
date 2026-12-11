@@ -13,6 +13,16 @@ for the manifest version.
 
 ### Fixed
 
+- **A mid-loop conflict was swallowed behind the wrong reason in the agent.** The done
+  check announced a conflict in a comment that said "STOP" over code that fell
+  through, so a conflict arriving between the loop-top check and the done check
+  reached the terminal-verdict guard — which did not test mergeability — and the agent
+  exited reporting "the reviewer concluded but did not approve". It now exits on
+  `CONFLICTING`, and that guard tests mergeability too.
+- **A conflict on the final wait pass no longer escalates as "stuck" in the skill.**
+  `MAX_WAIT_ITER` was evaluated before Route I, so a conflict developing on that pass
+  reported the very misdiagnosis Route I exists to remove. The wait escalation now
+  yields to a conflict.
 - **A conflicted PR was misreported as "CI or reviewer appears stuck."** No variant
   checked whether the PR could still merge, so a PR that developed a conflict with its
   base branch looked healthy to the state machine — CI green, reviewer approving, no
@@ -30,10 +40,25 @@ for the manifest version.
   check, with the conflict reported on the completion report's **Blockers** line.
 - **Workflow: a `conflicted` outcome**, evaluated *before* `merge-ready`, plus
   `conflicted` in the round schema.
-- `tests/shepherd-conflict/run.sh` — 32 assertions, run in CI. It extracts the skill's
+- `tests/shepherd-conflict/run.sh` — 35 assertions, run in CI. It extracts the skill's
   Step 2 `case` and the agent's `can_merge` by content and drives them against a
   stubbed `gh` for every answer GitHub can give, including the two that used to read as
   fine: `UNKNOWN` and a failed fetch.
+
+- **The review gate now fails on Critical or Major findings, whatever verdict the
+  model emitted.** The review prompt mapped a Major finding to the `comment` verdict
+  and the gate only failed on `CHANGES_REQUESTED`, so a review could list a Major
+  issue while every check stayed green and nothing stopped a merge — observed on
+  PR #55. That also contradicted `plugin/agents/reviewer.md`, whose "Verdict rules"
+  have always said a Major finding blocks. The prompt now matches it, and the gate
+  enforces it from the posted review body as a backstop, since the verdict line is
+  model output. It counts only structured finding headers, so an approving review
+  that writes "None." and then explains why is not red-gated.
+- `tests/review-gate/run.sh` — 20 assertions, run in CI. It extracts the shipped gate
+  script out of the workflow YAML with awk and runs it against a stubbed `gh`, so the
+  thing under test is what CI runs: findings block on any verdict, clean reviews do
+  not, and the pre-existing fail-closed paths (`CHANGES_REQUESTED`, no review posted,
+  API unreachable, fork or draft) are unchanged.
 
 ### Changed
 

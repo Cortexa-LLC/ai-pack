@@ -621,10 +621,23 @@ fi
 # A PR that cannot merge is not done, however green and however approved. Re-read it
 # here rather than reusing the loop-top value: a base-branch push can land mid-loop.
 MERGE_STATE=$(can_merge)
-if [ "$MERGE_STATE" != "MERGEABLE" ]; then
-  echo "🔀 Not merge-ready — mergeable=$MERGE_STATE against $BASE_REF"
-  # CONFLICTING: report blocked and STOP (no further automated event will fix it).
-  # UNKNOWN: it is still being computed — loop once more rather than declaring done.
+# This EXITS on a conflict; it does not merely announce one. A comment saying "STOP"
+# where the code falls through is worse than no comment: a conflict that lands
+# mid-loop would reach the terminal-verdict guard below, which does not test
+# MERGE_STATE, and the agent would exit reporting "the reviewer concluded but did not
+# approve" — the conflict swallowed behind the wrong reason, which is the same class
+# of confident misdiagnosis #51 exists to remove.
+if [ "$MERGE_STATE" = "CONFLICTING" ]; then
+  echo "🔀 PR #$PR conflicts with $BASE_REF — a mid-loop conflict; a rebase is the owner's call"
+  release_tree
+  # Write the full conflict report (§Completion Report, Blockers line) and STOP.
+  exit 0
+fi
+if [ "$MERGE_STATE" = "UNKNOWN" ]; then
+  # Computed asynchronously; this is normal seconds after a push. Fall through: the
+  # done-check condition below requires MERGEABLE, so an UNKNOWN cannot be declared
+  # done, and the next iteration re-reads it.
+  echo "🔀 mergeability UNKNOWN against $BASE_REF — not declaring done; re-checking next iteration"
 fi
 
 if [ "$ALL_OK" = "true" ] && [ "$OPEN_COUNT" -eq 0 ] && [ "$BODY_FINDINGS" -eq 0 ] \
@@ -661,7 +674,11 @@ else
   # not recognised here — is terminal-with-nothing-to-do and belongs on this exit
   # rather than falling through to the loop.
   # (Route G in plugin/skills/shepherd-pr/SKILL.md is the same exit condition.)
+  # $MERGE_STATE is CONFLICTING-free by here: the check above exits on a conflict
+  # before this guard can attribute it to the reviewer. Keep it that way — this guard
+  # reports a REVIEW outcome, so it must never be reachable with a conflict pending.
   if [ "$ALL_OK" = "true" ] && [ "$OPEN_COUNT" -eq 0 ] && [ "$BODY_FINDINGS" -eq 0 ] \
+     && [ "$MERGE_STATE" = "MERGEABLE" ] \
      && [ "$VERDICT" != "APPROVED" ] && [ "$VERDICT" != "PENDING" ]; then
     echo "🔎 PR #${PR} — the reviewer concluded but did not approve (${VERDICT} on ${HEAD_SHA:0:7})"
     echo "Nothing actionable remains; this verdict will not change without a new push."

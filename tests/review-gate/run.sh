@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# Tests for the "Claude verdict" gate in .github/workflows/claude-pr-review.yml.
+#
+# The gate is the only required check that can stop a merge on review findings, and
+# it was fail-open in a specific way: the review prompt mapped a Major finding to the
+# `comment` verdict, and the gate only failed on CHANGES_REQUESTED. So a review could
+# list a Major issue while every check stayed green -- observed on PR #55 -- which also
+# contradicted plugin/agents/reviewer.md, whose "Verdict rules" say Major blocks.
+#
+# This harness extracts the SHIPPED gate script out of the workflow YAML (by content,
+# with awk -- no YAML library needed) and runs it against a stubbed `gh`, so the thing
+# under test is the script CI actually runs.
+#
+# Usage: bash tests/review-gate/run.sh
+# Exit:  0 all passed, 1 any failure.
+set -u
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+WORK="$(mktemp -d 2>/dev/null || mktemp -d -t reviewgate)"
+trap 'cd /; rm -rf "$WORK"' EXIT
+
+WF="$ROOT/.github/workflows/claude-pr-review.yml"
+REVIEWER="$ROOT/plugin/agents/reviewer.md"
+
+pass=0; fail=0
+chk() { if [ "$2" = "$3" ]; then echo "  PASS $1"; pass=$((pass+1)); else echo "  FAIL $1: got '$2' want '$3'"; fail=$((fail+1)); fi; }
+
+echo "=== Environment ==="
+echo "  uname: $(uname -s 2>/dev/null || echo unknown)"
+echo "  bash:  ${BASH_VERSION:-<not bash>}"
+echo "  awk:   $(awk --version 2>/dev/null | head -1 || echo 'BSD awk (no --version)')"
+echo
+
+# ---------------------------------------------------------------- extraction
+# Find the verdict step by its name, then its `run: |` block, then dedent the block.
+echo "=== Extracting the shipped gate script ==="
+awk '
+  /^[[:space:]]*-[[:space:]]*name:[[:space:]]*Enforce review verdict/ { instep=1; next }
+  instep && /^[[:space:]]*run:[[:space:]]*\|/ {
+    match($0, /^[[:space:]]*/); indent = RLENGTH + 2; inrun = 1; next
+  }
+  inrun {
+    if ($0 ~ /^[[:space:]]*$/) { print ""; next }
+    match($0, /^[[:space:]]*/)
+    if (RLENGTH < indent) { exit }
+    print substr($0, indent + 1)
+  }
+' "$WF" > "$WORK/verdict.sh"
+
+if ! grep -q 'Enforce\|STATE=\|PAYLOAD=' "$WORK/verdict.sh"; then
+  echo "  FAIL extraction: the verdict step was not found in $WF"; exit 1
+fi
+bash -n "$WORK/verdict.sh" || { echo "  FAIL extraction: the shipped gate script does not parse"; exit 1; }
+# Shape checks: a gate that lost any of these would pass the behavioural cases below
+# for the wrong reason.
+for needle in 'CHANGES_REQUESTED' 'Critical|Major' 'exit 1'; do
+  grep -qE -- "$needle" "$WORK/verdict.sh" || { echo "  FAIL extraction: gate script is missing '$needle'"; exit 1; }
+done
+echo "  extracted $(wc -l < "$WORK/verdict.sh" | tr -d ' ') lines"
+echo
+
+# ----------------------------------------------------------------- fixtures
+mkdir -p "$WORK/bodies"
+cat > "$WORK/bodies/major.md" <<'EOF'
+## Critical Issues
+_None._
+
+## Major Issues
+
+**`plugin/agents/pr-shepherd.md:624` — CONFLICTING can be masked**
+
+Some explanation of the finding.
+
+## Minor Issues
+- a nit
+EOF
+cat > "$WORK/bodies/critical.md" <<'EOF'
+## Critical Issues
+
+**`a.sh:1` — command injection**
+
+## Major Issues
+_None._
+EOF
+cat > "$WORK/bodies/clean.md" <<'EOF'
+## Critical Issues
+_None._
+
+## Major Issues
+_None._
+
+## Minor Issues
+- a nit
+EOF
+# The shape that produced a FALSE POSITIVE in an earlier draft: an approving review
+# that writes "None." and then explains why. PR #50's real review looked like this.
+cat > "$WORK/bodies/none-plus-prose.md" <<'EOF'
+## Major Issues
+
+None.
+
+The previously-flagged `RUN_ID` naming collision is correctly resolved and enforced by
+test G1. The CRLF fail-open regression is covered by tests P1-P2, with **bold** used
+mid-sentence here deliberately.
+
+---
+
+## Minor Issues
+- a nit
+EOF
+cat > "$WORK/bodies/freeform.md" <<'EOF'
+Looks good to me. Nothing worth raising.
+EOF
+cat > "$WORK/bodies/bulleted-major.md" <<'EOF'
+## Major Issues
+- **`x.md:4` — a finding written as a bullet**
+EOF
+
+# ------------------------------------------------------------------ stub gh
+mkdir -p "$WORK/bin"
+cat > "$WORK/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+# Emits the GraphQL shape the gate queries. $GH_STATE and $GH_BODY_FILE drive it, and
+# $GH_FAIL=1 makes every attempt fail, to exercise the fail-closed path.
+[ "${GH_FAIL:-0}" = "1" ] && { echo "api error" >&2; exit 1; }
+BODY=$(python3 -I -c 'import json,sys; print(json.dumps(sys.stdin.read()))' < "${GH_BODY_FILE:-/dev/null}")
+cat <<JSON
+{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[
+ {"state":"COMMENTED","body":"an older review on an older head","commit":{"oid":"oldsha"}},
+ {"state":"${GH_STATE}","body":${BODY},"commit":{"oid":"abc123"}}
+]}}}}}
+JSON
+STUB
+chmod +x "$WORK/bin/gh"
+PATH="$WORK/bin:$PATH"; export PATH
+
+export REPO=o/r PR_NUMBER=55 HEAD_SHA=abc123 HAS_TOKEN=true REVIEW_RESULT=success IS_FORK_OR_DRAFT=false
+
+# gate <state> <body-file> -> echoes the exit code; stdout+stderr land in $WORK/out
+gate() {
+  GH_STATE="$1" GH_BODY_FILE="${2:-/dev/null}" bash "$WORK/verdict.sh" > "$WORK/out" 2>&1
+  echo $?
+}
+
+echo "=== Findings must block, whatever verdict the model emitted ==="
+
+echo "G1 Major finding + comment verdict (the PR #55 case) -> gate FAILS"
+rc=$(gate COMMENTED "$WORK/bodies/major.md")
+chk "exit" "$rc" "1"
+chk "names the mismatch" "$(grep -c 'Blocking findings with a non-blocking verdict' "$WORK/out")" "1"
+
+echo "G2 Major finding + approve verdict (model ignored the mapping) -> gate FAILS"
+chk "exit" "$(gate APPROVED "$WORK/bodies/major.md")" "1"
+
+echo "G3 Critical finding + approve verdict -> gate FAILS"
+chk "exit" "$(gate APPROVED "$WORK/bodies/critical.md")" "1"
+
+echo "G4 a finding written as a bullet still counts -> gate FAILS"
+chk "exit" "$(gate APPROVED "$WORK/bodies/bulleted-major.md")" "1"
+echo
+
+echo "=== Clean reviews must NOT be red-gated ==="
+
+echo "G5 approve with every section None -> gate passes"
+chk "exit" "$(gate APPROVED "$WORK/bodies/clean.md")" "0"
+
+echo "G6 approve that writes None and then explains why -> gate passes"
+# Prose inside a findings section is not a finding. Counting it would red-gate a clean
+# PR; this is the exact false positive an earlier draft of the gate produced.
+rc=$(gate APPROVED "$WORK/bodies/none-plus-prose.md")
+chk "exit" "$rc" "0"
+chk "no blocking error" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
+
+echo "G7 free-form approval with no section headings -> gate passes"
+chk "exit" "$(gate APPROVED "$WORK/bodies/freeform.md")" "0"
+
+echo "G8 comment verdict with nothing structured -> gate passes"
+chk "exit" "$(gate COMMENTED "$WORK/bodies/freeform.md")" "0"
+echo
+
+echo "=== Pre-existing gate behaviour is unchanged ==="
+
+echo "G9 CHANGES_REQUESTED still fails, with its own message"
+rc=$(gate CHANGES_REQUESTED "$WORK/bodies/major.md")
+chk "exit" "$rc" "1"
+chk "attributed to the reviewer" "$(grep -c 'Reviewer requested changes' "$WORK/out")" "1"
+
+echo "G10 no review on this head, but one was expected -> fails closed"
+rc=$(gate NONE "$WORK/bodies/clean.md")
+chk "exit" "$rc" "1"
+chk "says none was posted" "$(grep -c 'No review posted' "$WORK/out")" "1"
+
+echo "G11 API unreachable -> fails closed, not blind"
+GH_FAIL=1 GH_STATE=APPROVED GH_BODY_FILE="$WORK/bodies/clean.md" \
+  bash "$WORK/verdict.sh" > "$WORK/out" 2>&1
+chk "exit" "$?" "1"
+chk "says it cannot determine" "$(grep -c 'Cannot determine review state' "$WORK/out")" "1"
+
+echo "G12 fork or draft PR -> passes trivially, no review expected"
+IS_FORK_OR_DRAFT=true bash "$WORK/verdict.sh" > "$WORK/out" 2>&1
+chk "exit" "$?" "0"
+echo
+
+echo "=== The prompt mapping matches plugin/agents/reviewer.md ==="
+
+echo "G13 both say a Major finding blocks"
+chk "reviewer.md: Major only -> REQUEST CHANGES" \
+  "$([ "$(grep -ci 'Major only.*REQUEST CHANGES' "$REVIEWER")" -ge 1 ] && echo yes)" "yes"
+chk "workflow maps Major to request-changes" \
+  "$([ "$(grep -c 'any Major finding (no Critical)        -> request-changes' "$WF")" -ge 1 ] && echo yes)" "yes"
+# The divergence that caused this: the workflow prompt said `comment` while
+# reviewer.md said REQUEST CHANGES, and nothing compared the two.
+chk "workflow no longer maps Major to comment" \
+  "$(grep -c 'any Major finding (no Critical)        -> comment' "$WF")" "0"
+echo
+
+echo "============================================"
+echo "RESULT: $pass passed, $fail failed"
+echo "============================================"
+[ "$fail" -eq 0 ]
