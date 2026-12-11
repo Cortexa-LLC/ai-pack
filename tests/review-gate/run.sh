@@ -48,7 +48,9 @@ awk '
   }
 ' "$WF" > "$WORK/verdict.sh"
 
-if ! grep -q 'Enforce\|STATE=\|PAYLOAD=' "$WORK/verdict.sh"; then
+# -E, not BRE `\|`: alternation via `\|` is a GNU extension that a strict BSD grep
+# reads as a literal pipe, which would make this check fail for the wrong reason.
+if ! grep -qE 'Enforce|STATE=|PAYLOAD=' "$WORK/verdict.sh"; then
   echo "  FAIL extraction: the verdict step was not found in $WF"; exit 1
 fi
 bash -n "$WORK/verdict.sh" || { echo "  FAIL extraction: the shipped gate script does not parse"; exit 1; }
@@ -116,6 +118,30 @@ cat > "$WORK/bodies/bulleted-major.md" <<'EOF'
 ## Major Issues
 - **`x.md:4` — a finding written as a bullet**
 EOF
+# The format plugin/agents/reviewer.md actually SPECIFIES: `- [file:line] Issue — Fix`,
+# a plain bullet with no bold anywhere. A backstop that keyed on `**` alone missed it
+# entirely, so a review written exactly as documented could carry Major findings with
+# a non-blocking verdict and still pass the gate.
+cat > "$WORK/bodies/plain-bullet-major.md" <<'EOF'
+## Critical Issues
+_None._
+
+## Major Issues
+- [x.md:4] — bullet without bold
+EOF
+# Guard for the bracket form's false-positive edge: prose that OPENS with a markdown
+# link is not a finding. `[the docs](...)` has no colon inside the brackets, which is
+# why the gate's pattern requires one.
+cat > "$WORK/bodies/none-plus-link.md" <<'EOF'
+## Major Issues
+
+None.
+
+[The design note](https://example.invalid/x) explains why the asymmetry is deliberate.
+
+## Minor Issues
+- a nit
+EOF
 
 # ------------------------------------------------------------------ stub gh
 mkdir -p "$WORK/bin"
@@ -158,6 +184,13 @@ chk "exit" "$(gate APPROVED "$WORK/bodies/critical.md")" "1"
 
 echo "G4 a finding written as a bullet still counts -> gate FAILS"
 chk "exit" "$(gate APPROVED "$WORK/bodies/bulleted-major.md")" "1"
+
+echo "G4b a finding in reviewer.md's documented plain-bullet format -> gate FAILS"
+# `- [file:line] Issue — Fix` carries no bold, so a `**`-only backstop let the
+# documented format through. This is the regression guard for that hole.
+rc=$(gate APPROVED "$WORK/bodies/plain-bullet-major.md")
+chk "exit" "$rc" "1"
+chk "names the mismatch" "$(grep -c 'Blocking findings with a non-blocking verdict' "$WORK/out")" "1"
 echo
 
 echo "=== Clean reviews must NOT be red-gated ==="
@@ -169,6 +202,13 @@ echo "G6 approve that writes None and then explains why -> gate passes"
 # Prose inside a findings section is not a finding. Counting it would red-gate a clean
 # PR; this is the exact false positive an earlier draft of the gate produced.
 rc=$(gate APPROVED "$WORK/bodies/none-plus-prose.md")
+chk "exit" "$rc" "0"
+chk "no blocking error" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
+
+echo "G6b approve whose prose opens with a markdown link -> gate passes"
+# A line starting `[text](url)` is prose, not a `[file:line]` finding; the gate's
+# colon requirement is what keeps these apart.
+rc=$(gate APPROVED "$WORK/bodies/none-plus-link.md")
 chk "exit" "$rc" "0"
 chk "no blocking error" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
 
