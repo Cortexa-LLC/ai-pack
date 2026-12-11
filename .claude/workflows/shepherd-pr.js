@@ -28,6 +28,8 @@ if (!pr || !branch) throw new Error('args {pr, branch} are required')
 // shape keeps working.
 const repo = args.repo
 const HARD_CAP = args.maxRounds || 12   // runaway backstop, not a target
+const MAX_UNKNOWN_ROUNDS = 3            // consecutive UNKNOWN mergeability reads
+                                        // before reporting it as the blocker
 const MIN_ROUNDS = 5                    // floor for declaring 'stuck' only — a clean
                                         // verdict or an owner blocker still exits at
                                         // round 1; this is not a minimum round count
@@ -76,6 +78,7 @@ Do NOT merge the PR under any circumstances.`
 
 const history = []
 let noProgress = 0
+let unknownRounds = 0
 let nullRounds = 0
 
 for (let round = 1; round <= HARD_CAP; round++) {
@@ -110,10 +113,25 @@ for (let round = 1; round <= HARD_CAP; round++) {
   // `mergeUnknown` gates merge-ready for the same reason `conflicted` precedes it:
   // a clean verdict on a PR whose mergeability GitHub has not finished computing is
   // not a PR known to merge, and UNKNOWN is unknown rather than clean. Fall through
-  // to another round instead, which re-reads it; HARD_CAP bounds the retrying.
+  // to another round instead, which re-reads it; MAX_UNKNOWN_ROUNDS bounds the
+  // retrying, with a report that names mergeability rather than guessing.
   if (r.verdictClean && r.mergeUnknown) log(`round ${round}: verdict clean but mergeability still UNKNOWN — re-reading next round`)
   if (r.verdictClean && !r.mergeUnknown) return { outcome: 'merge-ready', rounds: round, head: r.headSha, minorsRemaining: r.minorCount, history }
   if (r.blockedOnOwner) return { outcome: 'blocked-on-owner', rounds: round, reason: r.blockedReason, history }
+
+  // Mergeability that never resolves needs its own exit, because every other one
+  // would describe it wrongly: the convergence checker below would call it stalled
+  // findings, and HARD_CAP would call it "still converging". Neither is true, and a
+  // confidently wrong report is the defect issue #51 was about. Not gated on
+  // MIN_ROUNDS: that floor exists so the loop does not give up while fix rounds are
+  // still buying progress, whereas re-reading an unresolved field a fourth time buys
+  // nothing and costs a full CI run.
+  if (r.mergeUnknown) unknownRounds++
+  else unknownRounds = 0
+  if (unknownRounds >= MAX_UNKNOWN_ROUNDS) {
+    return { outcome: 'stuck', rounds: round, repeatedFindings: [], history,
+             detail: `GitHub never resolved mergeability: \`mergeable\` read UNKNOWN on ${unknownRounds} consecutive rounds` }
+  }
 
   // Convergence: identical Critical+Major finding set with no count reduction = no progress.
   const prev = history[history.length - 2]
@@ -128,7 +146,12 @@ for (let round = 1; round <= HARD_CAP; round++) {
     const norm = (a) => JSON.stringify([...a].sort())
     const sameTitles = norm(prev.titles) === norm(r.findingTitles)
     const notFewer = (r.criticalCount + r.majorCount) >= (prev.critical + prev.major)
-    if (sameTitles && notFewer) noProgress++
+    // An empty blocking-finding set cannot have been "re-raised unchanged", so
+    // counting it as no-progress reported `stuck` with `repeatedFindings: []` about
+    // findings that never existed. The only way a clean round reaches this checker is
+    // the mergeUnknown fall-through above, which now has the exit it needs.
+    const hadFindings = (prev.critical + prev.major) > 0 || (r.criticalCount + r.majorCount) > 0
+    if (sameTitles && notFewer && hadFindings) noProgress++
     else noProgress = 0
   }
   if (noProgress >= 2 && round >= MIN_ROUNDS) {

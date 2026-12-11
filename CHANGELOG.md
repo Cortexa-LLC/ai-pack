@@ -13,6 +13,14 @@ for the manifest version.
 
 ### Fixed
 
+- **An unresolved `mergeable` made every variant reach for the wrong explanation.**
+  `UNKNOWN` was retried without bound, and what each variant said on giving up named
+  something it had never observed: the skill blamed CI or the reviewer at
+  `MAX_WAIT_ITER`, the workflow's convergence checker counted an empty finding set as
+  stalled and returned `stuck` with `repeatedFindings: []`, and the agent re-read the
+  field indefinitely. The retry is now bounded in all three, and each reports the
+  unresolved mergeability itself. Same defect shape as the conflict route below —
+  correct machinery, confident wrong report.
 - **A mid-loop conflict was swallowed behind the wrong reason in the agent.** The done
   check announced a conflict in a comment that said "STOP" over code that fell
   through, so a conflict arriving between the loop-top check and the done check

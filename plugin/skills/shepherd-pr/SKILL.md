@@ -349,7 +349,11 @@ if [ "$ITER" -ge "$MAX_ITER" ]; then
 fi
 if [ "$WAIT_ITER" -ge "$MAX_WAIT_ITER" ] && [ "$CONFLICTED" -eq 0 ]; then
   # run the §Tree Lock release block here
-  echo "⚠️  Max wait iterations ($MAX_WAIT_ITER) reached — CI or reviewer appears stuck. Review PR #$PR manually."
+  if [ "$MERGE_UNKNOWN" -eq 1 ]; then
+    echo "⚠️  Max wait iterations ($MAX_WAIT_ITER) reached and GitHub never resolved mergeability for PR #$PR (mergeable: UNKNOWN) — CI and the reviewer are not necessarily stuck. Review PR #$PR manually."
+  else
+    echo "⚠️  Max wait iterations ($MAX_WAIT_ITER) reached — CI or reviewer appears stuck. Review PR #$PR manually."
+  fi
   exit 1
 fi
 ```
@@ -361,6 +365,16 @@ exists to remove, reintroduced by ordering. The guard above hands that pass to R
 instead. It is deliberately on the wait guard only: `MAX_ITER` counts *fix attempts*,
 and a conflicted PR that has also exhausted its fix budget has two problems worth
 reporting as the iteration escalation.
+
+**`MERGE_UNKNOWN` changes the escalation's wording, not its outcome.** Unlike
+`CONFLICTED`, an unresolved `mergeable` has no terminal route to hand the pass to —
+Route F retries it, and a retry budget has to end somewhere. So the escalation still
+fires; what it must not do is blame CI or the reviewer for a field GitHub never
+finished computing. `MERGE_UNKNOWN == 1` on the escalating pass means Route F has been
+re-reading `mergeable` without ever getting an answer, which is the condition worth
+reporting. This is the same defect shape as Route I's — correct machinery, confident
+wrong report — and the workflow variant carries its own fix for it
+(`MAX_UNKNOWN_ROUNDS` in `.claude/workflows/shepherd-pr.js`).
 
 **Convergence rule:** the budget is generous by design — clean convergence against a
 thorough automated reviewer routinely takes more than 5 fix rounds; 5 is the minimum
@@ -909,7 +923,7 @@ Stop and report (no ScheduleWakeup) if:
 | Condition | Action |
 |-----------|--------|
 | `iter >= MAX_ITER` | Max iterations report above |
-| `wait_iter >= MAX_WAIT_ITER` | CI/reviewer stuck — escalate; Routes C, E, F all increment this counter, so slow reviewer or perpetually-pending CI exhausts it without any fix iteration occurring. Route E now waits only on `PENDING`, so a concluded-but-unapproved review no longer burns the budget |
+| `wait_iter >= MAX_WAIT_ITER` | CI/reviewer stuck — escalate, unless `MERGE_UNKNOWN == 1`, in which case report the unresolved mergeability instead of blaming CI or the reviewer; Routes C, E, F all increment this counter, so slow reviewer or perpetually-pending CI exhausts it without any fix iteration occurring. Route E now waits only on `PENDING`, so a concluded-but-unapproved review no longer burns the budget |
 | Same thread IDs unresolved 2 passes in a row | Report: "Thread stuck — may need human decision" |
 | Same findings re-raised unchanged 2 passes in a row (compare the bot's last two reviews via `gh api "repos/$REPO/pulls/$PR/reviews"` — see A2 convergence rule) | Non-converging — Stuck (Non-Converging) report above, with analysis of the repeated findings; a stall, not a failure |
 | `CONFLICTED == 1` (`mergeable == "CONFLICTING"`) | Route I fires before C, D, E, F and G — conflict report, no wakeup, no rebase. Never route on `mergeStateStatus`: it says `BLOCKED` for ordinary unsatisfied branch protection as readily as `DIRTY` for a real conflict |

@@ -52,6 +52,18 @@ awk '
   echo '}'
 } > "$WORK/skill_lib.sh"
 
+# Skill: the wait/fix escalation block, whose wording is what the user actually reads.
+awk '
+  /^```bash$/ { inb=1; buf=""; next }
+  /^```$/     { if (inb && buf ~ /Max wait iterations/) printf "%s", buf; inb=0; next }
+  inb         { buf = buf $0 "\n" }
+' "$SKILL" > "$WORK/escalate_raw.sh"
+{
+  echo 'escalate() {'
+  cat "$WORK/escalate_raw.sh"
+  echo '}'
+} > "$WORK/escalate_lib.sh"
+
 # Agent: the can_merge helper.
 awk '
   /^```bash$/ { inb=1; buf=""; next }
@@ -59,12 +71,13 @@ awk '
   inb         { buf = buf $0 "\n" }
 ' "$AGENT" > "$WORK/agent_lib.sh"
 
-for f in skill_lib agent_lib; do
+for f in skill_lib agent_lib escalate_lib; do
   if [ ! -s "$WORK/$f.sh" ]; then echo "  FAIL extraction: $f is empty"; exit 1; fi
   if ! bash -n "$WORK/$f.sh"; then echo "  FAIL extraction: $f does not parse"; exit 1; fi
 done
 grep -q 'MERGE_UNKNOWN=1' "$WORK/skill_lib.sh" || { echo "  FAIL skill snippet lost its UNKNOWN arm"; exit 1; }
 grep -q 'can_merge() {'   "$WORK/agent_lib.sh" || { echo "  FAIL agent snippet missing can_merge"; exit 1; }
+grep -q 'MAX_WAIT_ITER' "$WORK/escalate_lib.sh" || { echo "  FAIL escalation snippet lost its wait guard"; exit 1; }
 echo "  skill: $(wc -l < "$WORK/skill_lib.sh" | tr -d ' ') lines   agent: $(wc -l < "$WORK/agent_lib.sh" | tr -d ' ') lines"
 echo
 
@@ -90,6 +103,8 @@ PATH="$WORK/bin:$PATH"; export PATH
 . "$WORK/skill_lib.sh"
 # shellcheck disable=SC1090
 . "$WORK/agent_lib.sh"
+# shellcheck disable=SC1090
+. "$WORK/escalate_lib.sh"
 PR=42
 
 echo "=== Skill Step 2: mergeable -> CONFLICTED / MERGE_UNKNOWN ==="
@@ -136,6 +151,73 @@ for pair in "CONFLICTING CONFLICTING" "MERGEABLE MERGEABLE" "UNKNOWN UNKNOWN" " 
 done
 got="$(GH_FAIL=1 can_merge 2>/dev/null)"; rc=$?
 chk "fetch failure -> UNKNOWN, rc 0" "$got|$rc" "UNKNOWN|0"
+echo
+
+echo "=== Skill escalation wording: blame only what was actually observed ==="
+# The escalation is the last thing the user reads, so its wording IS the behaviour.
+# Driven in a subshell because the shipped block ends in `exit 1`.
+esc() {   # esc <WAIT_ITER> <CONFLICTED> <MERGE_UNKNOWN> -> echoes the message
+  ( ITER=0; MAX_ITER=10; MAX_WAIT_ITER=30; PR=42
+    WAIT_ITER="$1"; CONFLICTED="$2"; MERGE_UNKNOWN="$3"
+    escalate ) 2>&1
+}
+
+echo "U1 wait budget exhausted with mergeability resolved -> CI/reviewer wording"
+out=$(esc 30 0 0)
+chk "says CI or reviewer" "$(printf '%s' "$out" | grep -c 'CI or reviewer appears stuck')" "1"
+chk "does not mention mergeability" "$(printf '%s' "$out" | grep -ci 'mergeab')" "0"
+
+echo "U2 wait budget exhausted while mergeable is UNKNOWN -> names mergeability instead"
+out=$(esc 30 0 1)
+chk "names the real condition" "$(printf '%s' "$out" | grep -ci 'never resolved mergeability')" "1"
+chk "does not blame CI or reviewer" "$(printf '%s' "$out" | grep -c 'CI or reviewer appears stuck')" "0"
+chk "still escalates to the user" "$(printf '%s' "$out" | grep -ci 'manually')" "1"
+
+echo "U3 a conflict on the escalating pass still yields to Route I (no message at all)"
+out=$(esc 30 1 0)
+chk "silent, Route I reports it" "$(printf '%s' "$out" | grep -c 'Max wait iterations')" "0"
+
+echo "U4 the fix budget is untouched by mergeability (MAX_ITER counts fix attempts)"
+out=$( ( ITER=10; MAX_ITER=10; WAIT_ITER=0; MAX_WAIT_ITER=30; PR=42
+         CONFLICTED=0; MERGE_UNKNOWN=1; escalate ) 2>&1 )
+chk "fix escalation fires" "$(printf '%s' "$out" | grep -c 'Max fix iterations')" "1"
+echo
+
+echo "=== Workflow: an unresolved mergeable has its own bounded exit ==="
+
+echo "U5 the exit exists and is bounded by a named constant"
+chk "MAX_UNKNOWN_ROUNDS defined" "$(grep -c 'const MAX_UNKNOWN_ROUNDS' "$WORKFLOW")" "1"
+chk "the counter gates the exit" \
+  "$([ "$(grep -c 'unknownRounds >= MAX_UNKNOWN_ROUNDS' "$WORKFLOW")" -ge 1 ] && echo yes)" "yes"
+chk "the counter resets on a resolved read" \
+  "$([ "$(grep -c 'else unknownRounds = 0' "$WORKFLOW")" -ge 1 ] && echo yes)" "yes"
+chk "the detail names mergeability, not findings" \
+  "$([ "$(grep -c 'never resolved mergeability' "$WORKFLOW")" -ge 1 ] && echo yes)" "yes"
+
+echo "U6 it is evaluated BEFORE the convergence checker, which would misdescribe it"
+chk "unknown exit precedes convergence" "$(awk '
+  /unknownRounds >= MAX_UNKNOWN_ROUNDS/ { u=NR }
+  /Convergence: identical/              { c=NR }
+  END { print (u && c && u < c) ? "yes" : "no" }
+' "$WORKFLOW")" "yes"
+
+echo "U7 an empty blocking-finding set is never counted as findings re-raised"
+chk "the increment is guarded" \
+  "$([ "$(grep -c 'sameTitles && notFewer && hadFindings' "$WORKFLOW")" -ge 1 ] && echo yes)" "yes"
+chk "hadFindings reads both rounds" "$(awk '
+  /const hadFindings/ { print (/prev.critical/ && /r.criticalCount/) ? "yes" : "no" }
+' "$WORKFLOW")" "yes"
+echo
+
+echo "=== Agent: the same bound, carried the only way a prompt can carry it ==="
+chk "names a consecutive-read bound" \
+  "$([ "$(grep -ci 'three consecutive UNKNOWN' "$AGENT")" -ge 1 ] && echo yes)" "yes"
+chk "forbids blaming CI or the reviewer" \
+  "$([ "$(grep -c 'do not report it as CI or the reviewer being stuck' "$AGENT")" -ge 1 ] && echo yes)" "yes"
+chk "says why no shell variable can hold it" \
+  "$([ "$(grep -c 'fresh shell' "$AGENT")" -ge 1 ] && echo yes)" "yes"
+chk "it is a listed exit condition" \
+  "$([ "$(grep -c 'mergeability that' "$AGENT")" -ge 1 ] && echo yes)" "yes"
 echo
 
 echo "=== Shipped text: routing, ordering, and the no-rebase rule ==="

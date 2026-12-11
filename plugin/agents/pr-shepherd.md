@@ -174,8 +174,9 @@ You are a spawned subagent: there is no wakeup mechanism for you. If you end you
   by", "awaiting notification", and "monitoring in the background" are all just
   termination with the job unfinished.
 - Ending your turn is permitted **only** at a true exit condition: merge-ready, the
-  iteration budget genuinely exhausted (see §Iteration Budget), or blocked on an action
-  only the owner can take — each reported precisely. "State saved, waiting" is none of
+  iteration budget genuinely exhausted (see §Iteration Budget), mergeability that
+  GitHub never resolved (see §Mergeability), or blocked on an action only the owner can
+  take — each reported precisely. "State saved, waiting" is none of
   these; it is not a terminal state.
 
 ## Iteration Budget
@@ -283,6 +284,14 @@ can_merge() {   # echoes CONFLICTING | MERGEABLE | UNKNOWN; never fails
   few seconds after a push. Re-read it after the next wait; never treat it as
   mergeable, and never let the done check pass on it.
 - **`MERGEABLE`** — carry on.
+
+**Three consecutive UNKNOWN mergeability reads is a blocker, not a wait.** `UNKNOWN`
+resolves in seconds normally, so a third consecutive read means GitHub is not going to
+answer on this pass. Stop and report the unresolved mergeability as the blocker. Do not
+keep looping on it, and do not report it as CI or the reviewer being stuck — neither
+was asked anything. Carry the count yourself: each `Bash` call is a fresh shell, so no
+variable survives to do it for you, and the loop is one continuous turn in which you
+already hold every prior iteration's reading.
 
 **Never resolve the conflict yourself.** No `git rebase`, no `git merge` of the base
 branch, no `git pull`. Rebasing rewrites a branch the owner may be working on, and
@@ -636,7 +645,8 @@ fi
 if [ "$MERGE_STATE" = "UNKNOWN" ]; then
   # Computed asynchronously; this is normal seconds after a push. Fall through: the
   # done-check condition below requires MERGEABLE, so an UNKNOWN cannot be declared
-  # done, and the next iteration re-reads it.
+  # done, and the next iteration re-reads it. Bounded, though -- see the rule below:
+  # re-reading it forever is how an unresolved field becomes a wrong diagnosis.
   echo "🔀 mergeability UNKNOWN against $BASE_REF — not declaring done; re-checking next iteration"
 fi
 

@@ -72,7 +72,8 @@ round agent it is somewhere it is not.
 
 Exits, as returned in `outcome`: `merge-ready` (clean verdict) · `conflicted`
 (cannot merge into its base branch) · `blocked-on-owner` · `stuck` (no progress for
-two rounds, past `MIN_ROUNDS`) · `cap-reached` (hard backstop) · `error` (two
+two rounds past `MIN_ROUNDS`, or `mergeable` still `UNKNOWN` after
+`MAX_UNKNOWN_ROUNDS`) · `cap-reached` (hard backstop) · `error` (two
 consecutive round agents failed). `conflicted` is evaluated **before** `merge-ready`:
 an approved, green PR that cannot merge is not merge-ready. `MIN_ROUNDS` floors only
 the `stuck` exit — a clean verdict or an owner blocker still returns at round 1.
@@ -177,6 +178,9 @@ conflict:
 | Agent | `can_merge` at the top of the loop and again in the done check | Stops, conflict on the **Blockers** line |
 | Workflow | step 0 of each round, `conflicted` in the round schema | `conflicted` exit, before `merge-ready` |
 
+On an `UNKNOWN` that never resolves, see the bounds table below — the three variants
+differ in mechanism there, and the differences are load-bearing rather than drift.
+
 **Route on `mergeable`, never on `mergeStateStatus`.** `mergeStateStatus` reports
 `BLOCKED` for an ordinary unsatisfied branch-protection rule exactly as readily as
 `DIRTY` for a real conflict, so it is `BLOCKED` on healthy PRs in this repo constantly
@@ -189,6 +193,25 @@ PR read seconds after a push answers `UNKNOWN` legitimately. Each variant retrie
 rather than concluding: the skill routes it to its existing Route F retry, the agent
 re-reads after the next wait, the workflow re-reads once and otherwise carries on.
 Treating it as mergeable is what would let a success report describe an unmergeable PR.
+
+**But the retry is bounded, and what it reports on giving up names mergeability.** An
+`UNKNOWN` that never resolves is the conflict defect wearing different clothes: correct
+machinery, and then a confident report about something it never observed. Left
+unbounded, each variant reached for the nearest wrong explanation — the skill blamed CI
+or the reviewer at `MAX_WAIT_ITER`, the workflow's convergence checker called an empty
+finding set stalled and returned `stuck` with `repeatedFindings: []`, and the agent
+re-read the field indefinitely.
+
+| Variant | Bound | What it reports |
+|---|---|---|
+| Skill | the existing `MAX_WAIT_ITER`, whose message branches on `MERGE_UNKNOWN` | unresolved mergeability, not "CI or reviewer appears stuck" |
+| Agent | three consecutive `UNKNOWN` reads, counted by the agent itself — each `Bash` call is a fresh shell, so no variable can carry it | unresolved mergeability on the **Blockers** line |
+| Workflow | `MAX_UNKNOWN_ROUNDS` (3), checked before the convergence checker that would misdescribe it | `stuck`, with a `detail` naming `mergeable` |
+
+The thresholds differ on purpose. The skill reuses `MAX_WAIT_ITER` because Route F
+already owns its retry and a second counter would need to survive across wakeups; the
+other two bound it at three because a fourth re-read of an unresolved field buys
+nothing and costs a full CI round.
 
 **Why this is a correctness fix rather than a nicety.** Before it, a conflicted PR
 looked healthy to the state machine — CI green, reviewer approving, no threads — so it
