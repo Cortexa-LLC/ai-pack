@@ -277,6 +277,37 @@ _None._
 - [x.md:4] — a nit
 EOF
 
+# Headings written with NO space after the hashes. The gate has always opened a
+# section on `##Critical Issues`, so it must also close one on `##Minor Issues` --
+# when only the opening rule tolerated the missing space, the Critical section ran on
+# past every heading and the nit below read as a blocking finding.
+cat > "$WORK/bodies/nospace-headings-nit.md" <<'EOF'
+##Critical Issues
+Nothing worth raising in this diff.
+
+##Minor Issues
+- [x.md:4] a nit, not blocking
+EOF
+
+# The same inconsistency in the other direction: a finding titled as a no-space
+# sub-heading was never tested, because the sub-heading rule required the space too.
+cat > "$WORK/bodies/nospace-subheading-major.md" <<'EOF'
+##Critical Issues
+_None._
+
+##Major Issues
+###`app/api.py:12` unchecked index
+EOF
+
+# The line shapes that must NOT read as headings, or they would end a section early
+# and hide every finding below them. A review of this repo quotes both.
+cat > "$WORK/bodies/hash-number-and-shebang.md" <<'EOF'
+## Critical Issues
+#46 is where this pattern came from, and
+#!/usr/bin/env bash is how the script opens.
+- [x.md:4] real finding below both
+EOF
+
 # ------------------------------------------------------------------ stub gh
 # Needs python3 only to JSON-encode a review body for the stub below. Present on
 # ubuntu-latest and macOS, which are the only platforms this harness runs on.
@@ -470,6 +501,26 @@ echo "G14d a heading at the section's own level still ENDS it"
 rc=$(gate APPROVED "$WORK/bodies/empty-audit-tiers.md")
 chk "exit" "$rc" "0"
 chk "gate stayed quiet" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
+echo
+
+echo "=== A heading is recognised the same way everywhere ==="
+
+echo "G15 no-space headings: a nit under ##Minor Issues does NOT block"
+# The fail-CLOSED this pins: the gate opens a section on `##Critical Issues`, so a
+# close rule that demanded the space left the section open across every later heading
+# and red-gated a clean PR on its nits.
+rc=$(gate APPROVED "$WORK/bodies/nospace-headings-nit.md")
+chk "exit" "$rc" "0"
+chk "gate stayed quiet" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
+
+echo "G15b no-space headings: a sub-heading finding still COUNTS -> gate FAILS"
+# The fail-OPEN in the same inconsistency, caught by the same one-spelling fix.
+chk "exit" "$(gate APPROVED "$WORK/bodies/nospace-subheading-major.md")" "1"
+
+echo "G15c a line opening with #46 or #! is not a heading and does not end a section"
+# Regression guard for the heading test itself: loosening it to accept any `#` run
+# would make either line close the Critical section and hide the finding below.
+chk "exit" "$(gate APPROVED "$WORK/bodies/hash-number-and-shebang.md")" "1"
 echo
 
 echo "=== The prompt mapping matches plugin/agents/reviewer.md ==="

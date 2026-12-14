@@ -813,18 +813,28 @@ jobs:
           # Tests: G4/G4b both finding forms, G6/G6b/G6c/G6d/G6e/G6f the prose shapes,
           # G6g the declared hole, G14/G14b/G14c/G14d the sub-heading extent.
           BLOCKING=$(printf '%s\n' "$BODY" | awk '
-            # Depth of this heading, for the extent rule below. `match` is what sets
-            # RLENGTH; the pattern deliberately omits the trailing [[:space:]] so a
-            # no-space heading (`##Critical Issues`) is measured too.
-            /^#+/ { match($0, /^#+/); hdepth = RLENGTH }
-            /^#+[[:space:]]*(Critical|Major)[[:space:]]+Issues/ { inside=1; first=1; secdepth=hdepth; next }
-            # A heading ends the section only at the same level or above it. Note
-            # the apostrophe-free wording throughout: this awk program is a
-            # single-quoted shell string, so one apostrophe would close it.
-            # A `#46` at the start of a line is not a heading at all and must not
-            # end the section either, which is why the [[:space:]] stays: `#+`
-            # matches the `#`, and `4` is not a space.
-            /^#+[[:space:]]/ && hdepth <= secdepth { inside=0 }
+            # What counts as a heading, decided ONCE for every line. CommonMark
+            # wants a space after the hashes, but this reviewer also writes
+            # `##Critical Issues`, so a heading is hashes followed by a space OR by
+            # text that is neither a digit nor `!` -- which is what keeps `#46 is
+            # where this came from` and `#!/usr/bin/env bash` from reading as
+            # headings. Note the apostrophe-free wording throughout: this awk program
+            # is a single-quoted shell string, so one apostrophe would close it.
+            #
+            # Deciding it once is the whole point. When only the OPENING rule
+            # tolerated a missing space, `##Minor Issues` could not close
+            # `##Critical Issues`, so every nit below it read as a blocking finding
+            # (fail-CLOSED, test G15), and a no-space sub-heading finding was never
+            # tested at all (fail-OPEN, test G15b). One spelling, three rules.
+            { isheading = 0 }
+            /^#+/ {
+              match($0, /^#+/); hdepth = RLENGTH
+              rest = substr($0, hdepth + 1)
+              if (rest ~ /^[[:space:]]/ || rest ~ /^[^[:digit:]!]/) { isheading = 1 }
+            }
+            isheading && $0 ~ /^#+[[:space:]]*(Critical|Major)[[:space:]]+Issues/ { inside=1; first=1; secdepth=hdepth; next }
+            # A heading ends the section only at its own level or above it.
+            isheading && hdepth <= secdepth { inside=0 }
             inside && /^[[:space:]]*$/ { next }
             inside && first {
               first = 0
@@ -836,9 +846,9 @@ jobs:
             }
             # A finding written AS a deeper sub-heading: test its title, not the
             # hashes. A backtick opener counts here (see test 4 above).
-            inside && /^#+[[:space:]]/ {
-              title = $0
-              sub(/^#+[[:space:]]*/, "", title)
+            inside && isheading {
+              title = rest
+              sub(/^[[:space:]]*/, "", title)
               if (title ~ /^(\*\*|\[|`)/) {
                 cite = title
                 gsub(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^[:space:])]+/, "", cite)
