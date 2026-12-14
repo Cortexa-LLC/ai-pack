@@ -226,6 +226,88 @@ None.
 **Fixed:** the earlier finding at `tests/review-gate/run.sh:117` is resolved.
 EOF
 
+# A finding written as its own SUB-HEADING of the severity section, titled with a
+# backticked file:line. Two real bodies in this repo's review history (PR #48) use
+# exactly this shape. The old gate missed them twice over: the first `###` closed the
+# section, and the title opens with a backtick rather than `**` or `[`.
+cat > "$WORK/bodies/subheading-major.md" <<'EOF'
+## Critical Issues
+_None._
+
+## Major Issues
+### `.claude/workflows/shepherd-pr.js:107` — Order-sensitive title join defeats stuck detection
+
+The join is order-sensitive, so two rounds raising the same findings in a
+different order compare unequal.
+EOF
+
+# plugin/agents/reviewer.md's AUDIT MODE mandates `### Reproduced` / `### Read-only`
+# tiers, which puts every audit finding one level BELOW them. The section has to stay
+# open across both the tier heading and the finding under it.
+cat > "$WORK/bodies/audit-tier-major.md" <<'EOF'
+## Major Issues
+
+### Reproduced (demonstrated by execution)
+
+- **`src/app.py:88`** — the retry loop never terminates
+EOF
+
+# The no-line-number trade, applied to a sub-heading title. This is the real
+# `pr27` body's shape: a file is named, no line is. It falls through to the verdict
+# mapping, exactly as a bulleted finding without a line number does.
+cat > "$WORK/bodies/subheading-no-line.md" <<'EOF'
+## Critical Issues
+### [SECURITY] Unrestricted `Bash` tool grants arbitrary shell execution
+**`.github/workflows/claude-pr-review.yml` — `claude -p` invocation**
+
+The tool list carries no pattern restriction.
+EOF
+
+# A tier heading on its own must not populate an empty section: no opener, no
+# citation, no finding.
+cat > "$WORK/bodies/empty-audit-tiers.md" <<'EOF'
+## Critical Issues
+_None._
+
+### Reproduced (demonstrated by execution)
+
+### Read-only (not executed)
+
+## Minor Issues
+- [x.md:4] — a nit
+EOF
+
+# Headings written with NO space after the hashes. The gate has always opened a
+# section on `##Critical Issues`, so it must also close one on `##Minor Issues` --
+# when only the opening rule tolerated the missing space, the Critical section ran on
+# past every heading and the nit below read as a blocking finding.
+cat > "$WORK/bodies/nospace-headings-nit.md" <<'EOF'
+##Critical Issues
+Nothing worth raising in this diff.
+
+##Minor Issues
+- [x.md:4] a nit, not blocking
+EOF
+
+# The same inconsistency in the other direction: a finding titled as a no-space
+# sub-heading was never tested, because the sub-heading rule required the space too.
+cat > "$WORK/bodies/nospace-subheading-major.md" <<'EOF'
+##Critical Issues
+_None._
+
+##Major Issues
+###`app/api.py:12` unchecked index
+EOF
+
+# The line shapes that must NOT read as headings, or they would end a section early
+# and hide every finding below them. A review of this repo quotes both.
+cat > "$WORK/bodies/hash-number-and-shebang.md" <<'EOF'
+## Critical Issues
+#46 is where this pattern came from, and
+#!/usr/bin/env bash is how the script opens.
+- [x.md:4] real finding below both
+EOF
+
 # ------------------------------------------------------------------ stub gh
 # Needs python3 only to JSON-encode a review body for the stub below. Present on
 # ubuntu-latest and macOS, which are the only platforms this harness runs on.
@@ -388,6 +470,57 @@ chk "says it cannot determine" "$(grep -c 'Cannot determine review state' "$WORK
 echo "G12 fork or draft PR -> passes trivially, no review expected"
 IS_FORK_OR_DRAFT=true bash "$WORK/verdict.sh" > "$WORK/out" 2>&1
 chk "exit" "$?" "0"
+echo
+
+echo "=== A severity section extends through its sub-headings ==="
+
+echo "G14 a finding written as a backtick-titled sub-heading -> gate FAILS"
+# Both of the old gate's reasons for missing this are covered: the section must
+# survive the `###`, and the title's backtick opener must count.
+rc=$(gate APPROVED "$WORK/bodies/subheading-major.md")
+chk "exit" "$rc" "1"
+chk "blocking error" "$(grep -c 'Blocking findings' "$WORK/out")" "1"
+
+echo "G14b a finding under an AUDIT MODE tier sub-heading -> gate FAILS"
+# The finding is a normal bullet; what was broken is the section ending at the tier
+# heading above it, two lines earlier.
+chk "exit" "$(gate APPROVED "$WORK/bodies/audit-tier-major.md")" "1"
+
+echo "G14c DECLARED HOLE: a sub-heading finding naming a file but no line is NOT caught"
+# Same trade as a bulleted finding without a line number: a recap names a file, a
+# finding names both, and red-gating a clean PR is the more expensive error. The real
+# body this mirrors still blocks via its other section; the verdict mapping remains
+# the primary gate. If this flips, the citation test was loosened.
+rc=$(gate APPROVED "$WORK/bodies/subheading-no-line.md")
+chk "exit" "$rc" "0"
+chk "gate stayed quiet" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
+
+echo "G14d a heading at the section's own level still ENDS it"
+# The regression guard for the extent rule: `## Minor Issues` must still close
+# `## Critical Issues`, or every nit below it would read as a blocking finding.
+rc=$(gate APPROVED "$WORK/bodies/empty-audit-tiers.md")
+chk "exit" "$rc" "0"
+chk "gate stayed quiet" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
+echo
+
+echo "=== A heading is recognised the same way everywhere ==="
+
+echo "G15 no-space headings: a nit under ##Minor Issues does NOT block"
+# The fail-CLOSED this pins: the gate opens a section on `##Critical Issues`, so a
+# close rule that demanded the space left the section open across every later heading
+# and red-gated a clean PR on its nits.
+rc=$(gate APPROVED "$WORK/bodies/nospace-headings-nit.md")
+chk "exit" "$rc" "0"
+chk "gate stayed quiet" "$(grep -c 'Blocking findings' "$WORK/out")" "0"
+
+echo "G15b no-space headings: a sub-heading finding still COUNTS -> gate FAILS"
+# The fail-OPEN in the same inconsistency, caught by the same one-spelling fix.
+chk "exit" "$(gate APPROVED "$WORK/bodies/nospace-subheading-major.md")" "1"
+
+echo "G15c a line opening with #46 or #! is not a heading and does not end a section"
+# Regression guard for the heading test itself: loosening it to accept any `#` run
+# would make either line close the Critical section and hide the finding below.
+chk "exit" "$(gate APPROVED "$WORK/bodies/hash-number-and-shebang.md")" "1"
 echo
 
 echo "=== The prompt mapping matches plugin/agents/reviewer.md ==="

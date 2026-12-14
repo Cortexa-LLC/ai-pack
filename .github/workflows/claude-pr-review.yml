@@ -790,11 +790,51 @@ jobs:
           # request-changes — is still the primary gate; this backstop exists only for
           # the mapping being ignored, which is not the same failure.
           #
+          # Test 4, SECTION EXTENT: a finding is often written as its own sub-heading
+          # of the severity section rather than as a line inside it — three real
+          # bodies in this repo's review history do it, and plugin/agents/reviewer.md's
+          # AUDIT MODE mandates `### Reproduced` / `### Read-only` tiers, which puts
+          # every audit finding one level down. Closing the section at the first
+          # heading of ANY depth therefore ended it before its findings were read, and
+          # the sub-heading title was never tested at all. So: a heading closes the
+          # section only at its own level or ABOVE, and a deeper one has its title
+          # tested like any other line — same citation requirement, with a leading
+          # backtick accepted alongside `**` and `[`, because that is how those bodies
+          # title a finding (`### \`shepherd-pr.js:45\` — ...`) and a heading is a
+          # title by construction, not prose. The backtick is NOT accepted on ordinary
+          # lines, where a code span routinely opens a recap sentence.
+          #
+          # Still deliberately uncaught, per the no-line-number trade above: a
+          # sub-heading finding citing a file but no line, such as the real
+          # `### [SECURITY] Unrestricted Bash tool grants ... secrets in env`. That
+          # body falls through to the verdict mapping exactly as a bulleted finding
+          # without a line number does (test G14c pins it).
+          #
           # Tests: G4/G4b both finding forms, G6/G6b/G6c/G6d/G6e/G6f the prose shapes,
-          # G6g the declared hole.
+          # G6g the declared hole, G14/G14b/G14c/G14d the sub-heading extent.
           BLOCKING=$(printf '%s\n' "$BODY" | awk '
-            /^#+[[:space:]]*(Critical|Major)[[:space:]]+Issues/ { inside=1; first=1; next }
-            /^#+[[:space:]]/ { inside=0 }
+            # What counts as a heading, decided ONCE for every line. CommonMark
+            # wants a space after the hashes, but this reviewer also writes
+            # `##Critical Issues`, so a heading is hashes followed by a space OR by
+            # text that is neither a digit nor `!` -- which is what keeps `#46 is
+            # where this came from` and `#!/usr/bin/env bash` from reading as
+            # headings. Note the apostrophe-free wording throughout: this awk program
+            # is a single-quoted shell string, so one apostrophe would close it.
+            #
+            # Deciding it once is the whole point. When only the OPENING rule
+            # tolerated a missing space, `##Minor Issues` could not close
+            # `##Critical Issues`, so every nit below it read as a blocking finding
+            # (fail-CLOSED, test G15), and a no-space sub-heading finding was never
+            # tested at all (fail-OPEN, test G15b). One spelling, three rules.
+            { isheading = 0 }
+            /^#+/ {
+              match($0, /^#+/); hdepth = RLENGTH
+              rest = substr($0, hdepth + 1)
+              if (rest ~ /^[[:space:]]/ || rest ~ /^[^[:digit:]!]/) { isheading = 1 }
+            }
+            isheading && $0 ~ /^#+[[:space:]]*(Critical|Major)[[:space:]]+Issues/ { inside=1; first=1; secdepth=hdepth; next }
+            # A heading ends the section only at its own level or above it.
+            isheading && hdepth <= secdepth { inside=0 }
             inside && /^[[:space:]]*$/ { next }
             inside && first {
               first = 0
@@ -803,6 +843,18 @@ jobs:
               # short-circuit becomes dead code (caught by test G6f). The class
               # below is the portable spelling, and still rejects "nonexistent".
               if ($0 ~ /^[[:space:]]*[_*]*[Nn]one([^[:alnum:]]|$)/) { inside = 0; next }
+            }
+            # A finding written AS a deeper sub-heading: test its title, not the
+            # hashes. A backtick opener counts here (see test 4 above).
+            inside && isheading {
+              title = rest
+              sub(/^[[:space:]]*/, "", title)
+              if (title ~ /^(\*\*|\[|`)/) {
+                cite = title
+                gsub(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^[:space:])]+/, "", cite)
+                if (cite ~ /[^[:space:]]:[0-9]/) { found = 1 }
+              }
+              next
             }
             inside && /^[[:space:]]*([-*+][[:space:]]+)?(\*\*|\[)/ {
               cite = $0
